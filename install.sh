@@ -30,6 +30,7 @@ sudo apt-get update -q
 sudo apt-get install -y --no-install-recommends \
     python3-pip python3-venv python3-pygame \
     libsdl2-2.0-0 libsdl2-ttf-2.0-0 libsdl2-image-2.0-0 \
+    libgl1-mesa-dri libegl1 libgles2 libgbm1 \
     libusb-1.0-0 \
     fonts-dejavu-core \
     git libdrm-tests
@@ -136,6 +137,16 @@ echo "$APP_USER ALL=(ALL) NOPASSWD: /sbin/shutdown, /usr/sbin/shutdown" \
   | sudo tee /etc/sudoers.d/td5-shutdown >/dev/null
 sudo chmod 440 /etc/sudoers.d/td5-shutdown
 
+# ---- 6b. free the console -----------------------------------------------
+# SDL takes over the screen through KMS, but a login prompt on tty1 keeps
+# redrawing on top of it. This Pi is an appliance, so hand tty1 over.
+if systemctl is-enabled getty@tty1.service >/dev/null 2>&1; then
+  sudo systemctl disable --now getty@tty1.service
+  echo "      disabled the login prompt on tty1 (SSH is unaffected)"
+else
+  echo "      tty1 login prompt already disabled"
+fi
+
 # ---- 7. service ---------------------------------------------------------
 echo
 echo "[7/7] installing the systemd service"
@@ -193,6 +204,9 @@ cat <<EOF
      sudo systemctl restart $SERVICE
      journalctl -u $SERVICE -f
      lsusb | grep 0403
+
+ Bench testing with no cable attached:
+     cd $APP_DIR && TD5_DEMO=1 ./venv/bin/python td5_dashboard.py
 
  Calibration:
      edit sensors.cfg, then restart the service

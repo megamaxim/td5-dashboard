@@ -118,6 +118,20 @@ Mouse clicks work as touches, so the buttons and dialogs can be tested too.
 
 ---
 
+## Bench testing without the car
+
+Skip the 60 second ECU wait and go straight to simulated data:
+
+```bash
+cd ~/td5_dashboard
+TD5_DEMO=1 ./venv/bin/python td5_dashboard.py
+```
+
+or `./venv/bin/python td5_dashboard.py --demo`. The CONNECT button still
+works, so you can switch to a real ECU without restarting.
+
+---
+
 ## Calibrating the sensors
 
 Only RPM, speed and battery voltage are confirmed against real TD5 ECUs.
@@ -198,6 +212,8 @@ findmnt /media/td5usb
 | Symptom | Check |
 |---------|-------|
 | black screen | `journalctl -u td5-dashboard -f`; confirm `/dev/dri/card*` exists |
+| `EGL not initialized` | Mesa drivers missing: `sudo apt install libgl1-mesa-dri libegl1 libgles2 libgbm1` |
+| console login showing over the dashboard | `sudo systemctl disable --now getty@tty1` |
 | wrong resolution or no picture | `modetest -c \| grep -A3 connected`; try `TD5_HDMI_PORT=HDMI-A-2 bash install.sh` |
 | `kmsdrm not available` | user must be in `video` and `render` groups — reboot after installing |
 | cable not found | `lsusb \| grep 0403`; confirm `ftdi_sio` is blacklisted; reboot |

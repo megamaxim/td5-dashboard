@@ -135,6 +135,18 @@ class _NullLogger:
         pass
 
 
+def _demo_requested():
+    """
+    Start straight in demo mode, skipping the 60 second ECU wait.
+        TD5_DEMO=1 python td5_dashboard.py
+        python td5_dashboard.py --demo
+    Handy for bench testing with no cable attached.
+    """
+    if os.environ.get("TD5_DEMO", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    return "--demo" in sys.argv
+
+
 class Dashboard:
     SPLASH_SECONDS = 3.5
     CONNECT_TIMEOUT = 60.0
@@ -180,7 +192,8 @@ class Dashboard:
         self.comms = None
         self.thread = None
         if not preview:
-            self._start_comms(self.CONNECT_TIMEOUT)
+            # timeout 0 means go straight to demo without probing for an ECU
+            self._start_comms(0 if _demo_requested() else self.CONNECT_TIMEOUT)
         self.clock = pygame.time.Clock()
 
     def _init_display(self):
@@ -710,5 +723,25 @@ class Dashboard:
         }
 
 
+def _cli():
+    import argparse
+    ap = argparse.ArgumentParser(description="TD5 dashboard")
+    ap.add_argument("--demo", action="store_true",
+                    help="start in demo mode, skipping the ECU wait")
+    ap.add_argument("--timeout", type=float, default=None, metavar="SEC",
+                    help="seconds to wait for the ECU before demo mode "
+                         "(default 60; 0 means go straight to demo)")
+    ap.add_argument("--no-splash", action="store_true",
+                    help="skip the startup splash")
+    return ap.parse_args()
+
+
 if __name__ == "__main__":
+    _args = _cli()
+    if _args.demo:
+        Dashboard.CONNECT_TIMEOUT = 0.0
+    elif _args.timeout is not None:
+        Dashboard.CONNECT_TIMEOUT = _args.timeout
+    if _args.no_splash:
+        Dashboard.SPLASH_SECONDS = 0.0
     Dashboard().run()
