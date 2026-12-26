@@ -1,0 +1,140 @@
+# TD5 Dashboard
+
+Land Rover TD5 engine dashboard for **Raspberry Pi 5**, **Debian Bookworm
+Lite 64-bit**, on an **800 x 480 DSI touchscreen**.
+
+Protocol work based on [hairyone/pyTD5Tester](https://github.com/hairyone/pyTD5Tester)
+(Apache-2.0) and [EA2EGA/Ekaitza_Itzali](https://github.com/EA2EGA/Ekaitza_Itzali) (BSD-2).
+
+---
+
+## Hardware
+
+| Item | Notes |
+|------|-------|
+| Raspberry Pi 5 | any RAM size |
+| 800x480 DSI touchscreen | ribbon cable to the DSI port, touch over the same cable or USB |
+| VAG KKL diagnostic cable | **must** contain a genuine FTDI FT232R — check with `lsusb \| grep 0403` |
+| USB stick | FAT32, for data logging — optional |
+
+A CH340 clone cable reports `1a86:7523` and will not work. The fast-init
+sequence needs FTDI bit-bang mode, which clones do not provide.
+
+---
+
+## Install
+
+On the Pi:
+
+```bash
+sudo apt install -y git
+git clone https://github.com/YOUR_USERNAME/td5-dashboard.git ~/td5_dashboard
+cd ~/td5_dashboard
+bash install.sh
+sudo reboot
+```
+
+The installer works from wherever the repository is cloned. It sets up Python,
+blacklists `ftdi_sio` so pyftdi can claim the cable, adds your user to the
+hardware groups, enables KMS, grants shutdown rights to the power button,
+creates your `sensors.cfg`, and installs an autostart service.
+
+## Updating
+
+```bash
+cd ~/td5_dashboard
+bash update.sh
+```
+
+That pulls the latest code, refreshes Python packages and restarts the service.
+**Your calibration is safe** — `sensors.cfg` is in `.gitignore`, so it is never
+tracked, overwritten or conflicted. If a new release adds sensors to
+`sensors.default.cfg` that your file lacks, `update.sh` lists them so you can
+copy them across by hand.
+
+---
+
+## The two pages
+
+**Gauge page** — RPM band across the top with nine shift lights, big RPM and
+speed figures, and eight data cells. At maximum RPM the band and lights flash,
+each keeping its own zone colour.
+
+**Raw page** — every sensor listed with its PID, formula, scaled value and raw
+integer. This is the calibration screen.
+
+Switch pages with the **PAGE** button or the Tab key.
+
+---
+
+## Calibrating the sensors
+
+Only RPM, speed and battery voltage are confirmed against real TD5 ECUs.
+The rest use community formulas that need checking on your engine.
+
+1. Connect to the car and let the dashboard link up
+2. Plug in a FAT32 USB stick — logging starts on its own, the status bar
+   shows the filename and row count
+3. Drive, or idle and blip the throttle
+4. Pull the stick and open the CSV in Excel
+5. Compare the `*_raw` columns against values you know
+6. Write the formula into `sensors.cfg`
+7. `sudo systemctl restart td5-dashboard`
+
+### Formula syntax
+
+Use `raw` for the number the ECU sent. Operators: `+ - * / ^ ( )`
+
+```ini
+formula = raw                   # leave it alone
+formula = raw / 10.0 - 273.2    # kelvin x10 to celsius
+formula = raw / 1000.0          # millivolts to volts
+formula = (raw - 500) / 10.0    # offset then scale
+formula = raw ^ 0.5             # square root
+```
+
+Setting `formula = raw` on everything is the best starting point for a
+calibration run — you then see exactly what the ECU reports.
+
+---
+
+## CSV logging
+
+Every row carries the timestamp, elapsed seconds, each scaled value, each raw
+integer, and the derived boost / fuel flow / economy / AFR figures. One row
+every 0.5 s. The file is flushed after each write, so pulling the stick or
+losing power never costs more than the last row.
+
+Files land on the stick as `td5_log_YYYY-MM-DD_HH-MM-SS.csv`.
+
+---
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `td5_dashboard.py` | the pygame interface |
+| `td5_comms.py` | K-line / KWP2000 communication with the ECU |
+| `sensor_config.py` | reads `sensors.cfg` and compiles the formulas |
+| `sensors.default.cfg` | template, tracked by git |
+| `sensors.cfg` | **edit this** to calibrate — untracked, created on first run |
+| `update.sh` | pull latest code and restart |
+| `csv_logger.py` | USB stick logging |
+| `install.sh` | one-shot installer |
+| `logo.png` | optional splash image |
+
+---
+
+## Troubleshooting
+
+| Symptom | Check |
+|---------|-------|
+| black screen | `journalctl -u td5-dashboard -f`; confirm `/dev/dri/card*` exists |
+| `kmsdrm not available` | user must be in `video` and `render` groups — reboot after installing |
+| cable not found | `lsusb \| grep 0403`; confirm `ftdi_sio` is blacklisted; reboot |
+| values all `--` | wrong formula or PID — switch to the raw page and look at the raw column |
+| no USB logging | stick must be FAT32 and auto-mounted; check `lsblk` and `/media` |
+| touch does nothing | `ls /dev/input/event*`; user must be in the `input` group |
+
+The dashboard falls back to demo mode after 60 seconds without an ECU, so the
+screen is never blank while you work on the wiring.

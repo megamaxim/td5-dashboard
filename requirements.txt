@@ -1,0 +1,4 @@
+# Installed automatically by install.sh into the venv.
+# pygame comes from the system package python3-pygame
+# (the venv is created with --system-site-packages).
+pyftdi>=0.55.0

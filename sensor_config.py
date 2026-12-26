@@ -1,0 +1,114 @@
+"""
+sensor_config.py — parses sensors.cfg into sensor definitions.
+
+Each sensor knows its PID, which response bytes to read, and a
+compiled formula.  Formulas are restricted to + - * / ^ ( ) digits
+and the word 'raw', so nothing unsafe can be executed.
+"""
+
+import configparser
+import os
+import re
+import shutil
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(_HERE, "sensors.cfg")
+DEFAULT_PATH = os.path.join(_HERE, "sensors.default.cfg")
+
+
+def ensure_config(path=CFG_PATH, template=DEFAULT_PATH):
+    """
+    Create sensors.cfg from the template on first run.
+
+    sensors.cfg holds your calibration and is deliberately NOT tracked by
+    git, so 'git pull' can never overwrite or conflict with your formulas.
+    """
+    if os.path.exists(path):
+        return path
+    if os.path.exists(template):
+        shutil.copyfile(template, path)
+        print("[sensor_config] created %s from template" % os.path.basename(path))
+    else:
+        print("[sensor_config] WARNING: no %s and no template found" % path)
+    return path
+
+_SAFE = re.compile(r'^[\d\s\.\+\-\*\/\(\)\^]*(?:raw[\d\s\.\+\-\*\/\(\)\^]*)*$')
+
+
+def _compile(formula: str):
+    """Compile an Excel-style formula into a callable f(raw) -> float."""
+    expr = formula.strip()
+    if not _SAFE.match(expr.replace("raw", "")):
+        raise ValueError("unsafe formula: %r" % formula)
+    code = compile(expr.replace("^", "**"), "<formula>", "eval")
+
+    def run(raw):
+        try:
+            return eval(code, {"__builtins__": {}}, {"raw": raw})
+        except Exception:
+            return None
+
+    return run
+
+
+class SensorDef:
+    __slots__ = ("name", "pid", "b0", "b1", "fn", "unit", "label",
+                 "enabled", "formula_text")
+
+    def __init__(self, name, pid, b0, b1, fn, unit, label, enabled, formula_text):
+        self.name = name
+        self.pid = pid
+        self.b0 = b0
+        self.b1 = b1
+        self.fn = fn
+        self.unit = unit
+        self.label = label
+        self.enabled = enabled
+        self.formula_text = formula_text
+
+    def apply(self, resp):
+        """Return (scaled_value, raw_int) from a PID response bytearray."""
+        try:
+            if self.b1 > self.b0:
+                raw = 0
+                for b in resp[self.b0:self.b1]:
+                    raw = (raw << 8) | b
+            else:
+                raw = resp[self.b0]
+        except (IndexError, TypeError):
+            return None, None
+        return self.fn(raw), raw
+
+
+def load_sensors(path=CFG_PATH):
+    ensure_config(path)
+    cfg = configparser.ConfigParser()
+    cfg.read(path)
+    out = {}
+    for sec in cfg.sections():
+        try:
+            enabled = cfg.get(sec, "enabled", fallback="true").strip().lower() == "true"
+            pid = int(cfg.get(sec, "pid"), 16)
+            b0, b1 = [int(x) for x in cfg.get(sec, "bytes").split(",")]
+            ftext = cfg.get(sec, "formula", fallback="raw").strip()
+            out[sec] = SensorDef(
+                name=sec, pid=pid, b0=b0, b1=b1,
+                fn=_compile(ftext),
+                unit=cfg.get(sec, "unit", fallback=""),
+                label=cfg.get(sec, "label", fallback=sec),
+                enabled=enabled,
+                formula_text=ftext,
+            )
+        except Exception as exc:
+            print("[sensor_config] skipping [%s]: %s" % (sec, exc))
+    print("[sensor_config] loaded %d sensors" % len(out))
+    return out
+
+
+def group_by_pid(sensors):
+    """{pid_int: [SensorDef, ...]} for enabled sensors only."""
+    groups = {}
+    for sd in sensors.values():
+        if sd.enabled:
+            groups.setdefault(sd.pid, []).append(sd)
+    return groups

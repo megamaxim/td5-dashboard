@@ -1,0 +1,27 @@
+# ---- local calibration (never tracked) ----
+# sensors.cfg is created from sensors.default.cfg on first run and holds
+# YOUR formulas. Keeping it untracked means 'git pull' can never clobber
+# your calibration work.
+sensors.cfg
+
+# ---- python ----
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+*.egg-info/
+
+# ---- runtime output ----
+*.csv
+*.log
+
+# ---- optional local branding ----
+# Drop your own logo.png in the folder; it stays out of the repo.
+logo.png
+
+# ---- editors / os ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

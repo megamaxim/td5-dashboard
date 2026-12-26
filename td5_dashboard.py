@@ -1,0 +1,692 @@
+"""
+td5_dashboard.py — Land Rover TD5 touchscreen dashboard
+Raspberry Pi 5, Debian Bookworm Lite 64-bit, 800x480 DSI panel.
+
+Two pages, toggled by the PAGE button:
+  1  Gauge view  - RPM band, 9 shift lights, eight data cells
+  2  Raw view    - every sensor with its formula, scaled value and raw int
+
+At maximum RPM the band segments and the lights flash in their own
+zone colours (green stays green, amber stays amber, red stays red).
+"""
+
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+from enum import Enum, auto
+
+import pygame
+
+from csv_logger import CSVLogger
+from sensor_config import load_sensors
+from td5_comms import ConnectionState, TD5Comms, detect_devices
+
+# ---- screen -------------------------------------------------------------
+W, H = 800, 480
+FPS = 30
+
+RPM_MIN, RPM_MAX = 600, 4400
+FLASH_HZ = 5.0
+
+# ---- palette ------------------------------------------------------------
+BG = (7, 7, 14)
+PANEL = (13, 13, 24)
+CELL = (10, 10, 21)
+LINE = (28, 28, 52)
+WHITE = (238, 240, 250)
+DIM = (74, 74, 104)
+DARK = (34, 34, 56)
+
+G_LIT, G_DIM = (0, 232, 72), (4, 24, 10)
+Y_LIT, Y_DIM = (240, 200, 0), (26, 21, 0)
+R_LIT, R_DIM = (240, 24, 40), (28, 3, 6)
+
+OK_C = (38, 185, 72)
+WARN_C = (200, 128, 0)
+ERR_C = (190, 32, 32)
+DEMO_C = (86, 86, 190)
+CYAN = (0, 198, 224)
+
+# ---- band geometry ------------------------------------------------------
+BX0, BX1 = 40, 768          # left and right ends of the band
+CORNER = 268                # x where the rise flattens out
+TOP_FLAT, BOT_FLAT = 84, 158
+TOP_START, BOT_START = 196, 250
+SKEW_MAX = 40               # lean of the left-hand segments
+N_SEG = 20
+
+# ---- layout -------------------------------------------------------------
+LIGHT_CY, LIGHT_R = 34, 21
+BAND_LABEL_Y = 210          # RPM / speed overlay baseline
+CELL_Y0, CELL_H = 262, 78
+STATUS_Y = 420
+
+
+def smoothstep(v):
+    return v * v * (3.0 - 2.0 * v)
+
+
+def band_top(x):
+    if x >= CORNER:
+        return TOP_FLAT
+    return TOP_START + (TOP_FLAT - TOP_START) * smoothstep((x - BX0) / (CORNER - BX0))
+
+
+def band_bottom(x):
+    if x >= CORNER:
+        return BOT_FLAT
+    return BOT_START + (BOT_FLAT - BOT_START) * smoothstep((x - BX0) / (CORNER - BX0))
+
+
+def band_skew(x):
+    if x >= CORNER:
+        return 0.0
+    return SKEW_MAX * (1.0 - smoothstep((x - BX0) / (CORNER - BX0)))
+
+
+def zone_colours(frac):
+    if frac < 1.0 / 3.0:
+        return G_LIT, G_DIM
+    if frac < 2.0 / 3.0:
+        return Y_LIT, Y_DIM
+    return R_LIT, R_DIM
+
+
+def rpm_fraction(rpm):
+    return max(0.0, min(1.0, (rpm - RPM_MIN) / float(RPM_MAX - RPM_MIN)))
+
+
+def fmt(value, spec="{:.1f}"):
+    if value is None:
+        return "--"
+    try:
+        return spec.format(value)
+    except (ValueError, TypeError):
+        return str(value)
+
+
+class Page(Enum):
+    GAUGE = auto()
+    RAW = auto()
+
+
+class Modal(Enum):
+    NONE = auto()
+    POWER = auto()
+    CONNECT = auto()
+
+
+class Dashboard:
+    SPLASH_SECONDS = 3.5
+    CONNECT_TIMEOUT = 60.0
+
+    # ---- setup ----------------------------------------------------------
+    def __init__(self):
+        self._init_display()
+        self._init_fonts()
+        self._load_logo()
+        self._build_segments()
+
+        self.sensors = load_sensors()
+        self.sensor_names = [n for n, s in self.sensors.items() if s.enabled]
+
+        self.page = Page.GAUGE
+        self.modal = Modal.NONE
+        self.modal_rects = {}
+        self.scroll = 0
+        self.splash_start = time.monotonic()
+        self.in_splash = True
+        self.smooth_rpm = float(RPM_MIN)
+
+        self._lock = threading.Lock()
+        self._data = {}
+        self._state = ConnectionState.DISCONNECTED
+        self._deadline = 0.0
+
+        self.logger = CSVLogger(
+            self.sensor_names,
+            extra_names=["boost_bar", "fuel_lph", "fuel_econ", "afr"],
+        )
+
+        self.r_page = pygame.Rect(0, 0, 1, 1)
+        self.r_conn = pygame.Rect(0, 0, 1, 1)
+        self.r_pwr = pygame.Rect(0, 0, 1, 1)
+
+        self.comms = None
+        self.thread = None
+        self._start_comms(self.CONNECT_TIMEOUT)
+        self.clock = pygame.time.Clock()
+
+    def _init_display(self):
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
+        pygame.init()
+        try:
+            self.screen = pygame.display.set_mode((W, H), pygame.NOFRAME)
+        except pygame.error:
+            self.screen = pygame.display.set_mode((W, H))
+        pygame.display.set_caption("TD5")
+        pygame.mouse.set_visible(False)
+
+    def _init_fonts(self):
+        mono = ["dejavusansmono", "liberationmono", "couriernew", None]
+        prop = ["dejavusans", "liberationsans", "freesans", None]
+
+        def pick(size, bold=False, names=prop):
+            for name in names:
+                try:
+                    return pygame.font.SysFont(name, size, bold=bold)
+                except Exception:
+                    continue
+            return pygame.font.Font(None, size)
+
+        self.f_huge = pick(62, True, mono)
+        self.f_big = pick(34, True, mono)
+        self.f_cell = pick(28, True, mono)
+        self.f_row = pick(15, True, mono)
+        self.f_lbl = pick(12, False, mono)
+        self.f_small = pick(12, False, prop)
+        self.f_btn = pick(13, True, prop)
+        self.f_mh = pick(22, True, prop)
+        self.f_mb = pick(17, True, prop)
+        self.f_splash = pick(40, True, prop)
+        self.f_sub = pick(16, False, prop)
+
+    def _load_logo(self):
+        self.logo = None
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
+        if os.path.exists(path):
+            try:
+                img = pygame.image.load(path).convert_alpha()
+                iw, ih = img.get_size()
+                scale = min(260.0 / iw, 230.0 / ih)
+                self.logo = pygame.transform.smoothscale(
+                    img, (int(iw * scale), int(ih * scale)))
+            except Exception as exc:
+                print("[dash] logo: %s" % exc)
+
+    def _build_segments(self):
+        """Pre-compute the quad for every band segment."""
+        self.segments = []
+        for i in range(N_SEG):
+            xa = BX0 + (BX1 - BX0) * (i / float(N_SEG))
+            xb = BX0 + (BX1 - BX0) * ((i + 1) / float(N_SEG))
+            quad = [
+                (xa + band_skew(xa), band_top(xa)),
+                (xb + band_skew(xb), band_top(xb)),
+                (xb, band_bottom(xb)),
+                (xa, band_bottom(xa)),
+            ]
+            self.segments.append({
+                "quad": quad,
+                "frac": i / float(N_SEG - 1),
+                "top": (quad[0], quad[1]),
+                "div": (quad[1], quad[2]),
+            })
+
+        self.band_outline_top = [
+            (x + band_skew(x), band_top(x)) for x in range(BX0, BX1 + 1, 4)]
+        self.band_outline_bot = [
+            (x, band_bottom(x)) for x in range(BX0, BX1 + 1, 4)]
+
+    # ---- comms ----------------------------------------------------------
+    def _start_comms(self, timeout):
+        if self.thread and self.thread.is_alive():
+            self.comms.stop()
+            self.thread.join(timeout=3)
+        with self._lock:
+            self._data = {}
+        self._deadline = time.monotonic() + max(timeout, 0.1)
+        self.comms = TD5Comms(self._on_data, self._on_state,
+                              connect_timeout=timeout)
+        self.thread = threading.Thread(target=self.comms.run, daemon=True)
+        self.thread.start()
+
+    def _on_data(self, data):
+        with self._lock:
+            self._data.update(data)
+        self.logger.update(data)
+
+    def _on_state(self, state):
+        with self._lock:
+            self._state = state
+
+    # ---- main loop ------------------------------------------------------
+    def run(self):
+        try:
+            while True:
+                self._handle_events()
+                with self._lock:
+                    data = dict(self._data)
+                    state = self._state
+
+                target = float(data.get("rpm") or RPM_MIN)
+                self.smooth_rpm += (target - self.smooth_rpm) * 0.25
+
+                if self.in_splash:
+                    self._draw_splash()
+                    if time.monotonic() - self.splash_start >= self.SPLASH_SECONDS:
+                        self.in_splash = False
+                else:
+                    self._draw(data, state)
+                self.clock.tick(FPS)
+        except KeyboardInterrupt:
+            self._quit()
+
+    def _handle_events(self):
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT:
+                self._quit()
+            elif ev.type == pygame.KEYDOWN:
+                if ev.key == pygame.K_ESCAPE:
+                    self.modal = Modal.NONE if self.modal != Modal.NONE else Modal.POWER
+                elif ev.key == pygame.K_TAB:
+                    self._toggle_page()
+                elif ev.key == pygame.K_DOWN:
+                    self.scroll += 1
+                elif ev.key == pygame.K_UP:
+                    self.scroll = max(0, self.scroll - 1)
+            elif ev.type in (pygame.MOUSEBUTTONDOWN, pygame.FINGERDOWN):
+                if ev.type == pygame.FINGERDOWN:
+                    pos = (int(ev.x * W), int(ev.y * H))
+                else:
+                    pos = ev.pos
+                self._on_touch(pos)
+
+    def _on_touch(self, pos):
+        if self.in_splash:
+            return
+        if self.modal != Modal.NONE:
+            for name, rect in self.modal_rects.items():
+                if rect and rect.collidepoint(pos):
+                    self._modal_action(name)
+                    return
+            return
+
+        if self.r_pwr.collidepoint(pos):
+            self.modal = Modal.POWER
+            self.modal_rects = {}
+        elif self.r_conn.collidepoint(pos):
+            self.modal = Modal.CONNECT
+            self.modal_rects = {}
+        elif self.r_page.collidepoint(pos):
+            self._toggle_page()
+        elif self.page is Page.RAW:
+            if pos[1] < H / 2:
+                self.scroll = max(0, self.scroll - 1)
+            else:
+                self.scroll += 1
+
+    def _toggle_page(self):
+        self.page = Page.RAW if self.page is Page.GAUGE else Page.GAUGE
+        self.scroll = 0
+
+    def _modal_action(self, name):
+        if name == "cancel":
+            self.modal = Modal.NONE
+        elif name == "close":
+            self._quit()
+        elif name == "shutdown":
+            self._shutdown()
+        elif name == "reconnect":
+            self.modal = Modal.NONE
+            self._start_comms(self.CONNECT_TIMEOUT)
+        elif name in ("demo", "disconnect"):
+            self.modal = Modal.NONE
+            self._start_comms(0)
+
+    def _quit(self):
+        if self.comms:
+            self.comms.stop()
+        self.logger.stop()
+        pygame.quit()
+        sys.exit(0)
+
+    def _shutdown(self):
+        if self.comms:
+            self.comms.stop()
+        self.logger.stop()
+        pygame.quit()
+        subprocess.run(["sudo", "shutdown", "-h", "now"])
+        sys.exit(0)
+
+    # ---- splash ---------------------------------------------------------
+    def _draw_splash(self):
+        sc = self.screen
+        sc.fill(BG)
+        progress = min(1.0, (time.monotonic() - self.splash_start) / self.SPLASH_SECONDS)
+
+        if self.logo:
+            rect = self.logo.get_rect(center=(W // 2, H // 2 - 26))
+            sc.blit(self.logo, rect)
+        else:
+            cx, cy = W // 2, H // 2 - 28
+            pygame.draw.circle(sc, (16, 20, 34), (cx, cy), 112)
+            pygame.draw.circle(sc, (40, 120, 240), (cx, cy), 112, 4)
+            t1 = self.f_splash.render("WYATT", True, WHITE)
+            sc.blit(t1, (cx - t1.get_width() // 2, cy - 30))
+            t2 = self.f_sub.render("DS SOLUTIONS", True, (40, 120, 240))
+            sc.blit(t2, (cx - t2.get_width() // 2, cy + 18))
+
+        bar_w, bar_x, bar_y = 380, (W - 380) // 2, H - 52
+        pygame.draw.rect(sc, DARK, (bar_x, bar_y, bar_w, 5), border_radius=3)
+        pygame.draw.rect(sc, (40, 120, 240),
+                         (bar_x, bar_y, max(5, int(bar_w * progress)), 5),
+                         border_radius=3)
+        lbl = self.f_small.render("TD5 Dashboard  v4.0", True, DIM)
+        sc.blit(lbl, (W // 2 - lbl.get_width() // 2, bar_y + 14))
+        pygame.display.flip()
+
+    # ---- main draw ------------------------------------------------------
+    def _draw(self, data, state):
+        sc = self.screen
+        sc.fill(BG)
+        if self.page is Page.GAUGE:
+            self._draw_gauge_page(sc, data)
+        else:
+            self._draw_raw_page(sc, data)
+        self._draw_status(sc, state)
+        if self.modal is not Modal.NONE:
+            self._draw_modal(sc, state)
+        pygame.display.flip()
+
+    # ---- gauge page -----------------------------------------------------
+    def _draw_gauge_page(self, sc, data):
+        frac = rpm_fraction(self.smooth_rpm)
+        redline = frac >= 0.985
+        flash_on = redline and math.sin(time.monotonic() * FLASH_HZ * 2 * math.pi) > 0
+
+        self._draw_lights(sc, frac, redline, flash_on)
+        self._draw_band(sc, frac, redline, flash_on)
+        self._draw_rpm_speed(sc, data, frac)
+        self._draw_cells(sc, data)
+
+    def _draw_lights(self, sc, frac, redline, flash_on):
+        groups = [G_LIT, G_LIT, G_LIT, Y_LIT, Y_LIT, Y_LIT, R_LIT, R_LIT, R_LIT]
+        dims = [G_DIM, G_DIM, G_DIM, Y_DIM, Y_DIM, Y_DIM, R_DIM, R_DIM, R_DIM]
+        xs = [68, 148, 228, 328, 408, 488, 588, 668, 748]
+
+        for i, cx in enumerate(xs):
+            lit_col, dim_col = groups[i], dims[i]
+            if redline:
+                on = flash_on
+            else:
+                on = frac >= (i + 1) / 9.0
+            colour = lit_col if on else dim_col
+
+            if on:
+                glow = pygame.Surface((LIGHT_R * 5, LIGHT_R * 5), pygame.SRCALPHA)
+                pygame.draw.circle(glow, lit_col + (46,),
+                                   (LIGHT_R * 2 + LIGHT_R // 2,
+                                    LIGHT_R * 2 + LIGHT_R // 2),
+                                   int(LIGHT_R * 1.9))
+                sc.blit(glow, (cx - LIGHT_R * 2 - LIGHT_R // 2,
+                               LIGHT_CY - LIGHT_R * 2 - LIGHT_R // 2))
+            pygame.draw.circle(sc, colour, (cx, LIGHT_CY), LIGHT_R)
+            if on:
+                hi = tuple(min(255, c + 70) for c in lit_col)
+                pygame.draw.circle(sc, hi, (cx - 6, LIGHT_CY - 6), LIGHT_R // 3)
+            pygame.draw.circle(sc, (0, 0, 0), (cx, LIGHT_CY), LIGHT_R, 1)
+
+    def _draw_band(self, sc, frac, redline, flash_on):
+        for seg in self.segments:
+            lit_col, dim_col = zone_colours(seg["frac"])
+            if redline:
+                on = flash_on
+            else:
+                on = frac >= seg["frac"]
+            pygame.draw.polygon(sc, lit_col if on else dim_col, seg["quad"])
+            if on:
+                pygame.draw.line(sc, (255, 255, 255), seg["top"][0], seg["top"][1], 3)
+            pygame.draw.line(sc, BG, seg["div"][0], seg["div"][1], 3)
+
+        pygame.draw.lines(sc, (190, 196, 220), False, self.band_outline_top, 2)
+        pygame.draw.lines(sc, (190, 196, 220), False, self.band_outline_bot, 2)
+        pygame.draw.line(sc, (190, 196, 220),
+                         (BX0 + band_skew(BX0), band_top(BX0)),
+                         (BX0, band_bottom(BX0)), 2)
+        pygame.draw.line(sc, (190, 196, 220),
+                         (BX1, band_top(BX1)), (BX1, band_bottom(BX1)), 2)
+
+    def _draw_rpm_speed(self, sc, data, frac):
+        rpm = int(data.get("rpm") or 0)
+        spd = int(data.get("speed") or 0)
+
+        if frac > 0.78:
+            rpm_col = R_LIT
+        elif frac > 0.44:
+            rpm_col = Y_LIT
+        else:
+            rpm_col = G_LIT
+
+        surf = self.f_huge.render(str(rpm), True, rpm_col)
+        sc.blit(surf, (300, BAND_LABEL_Y - 44))
+        lbl = self.f_lbl.render("RPM", True, DIM)
+        sc.blit(lbl, (300 + surf.get_width() + 8, BAND_LABEL_Y - 18))
+
+        surf2 = self.f_huge.render(str(spd), True, WHITE)
+        sc.blit(surf2, (560, BAND_LABEL_Y - 44))
+        lbl2 = self.f_lbl.render("km/h", True, DIM)
+        sc.blit(lbl2, (560 + surf2.get_width() + 8, BAND_LABEL_Y - 18))
+
+        pygame.draw.line(sc, LINE, (296, BAND_LABEL_Y + 8),
+                         (W - 32, BAND_LABEL_Y + 8), 1)
+
+    def _draw_cells(self, sc, data):
+        econ_unit = data.get("fuel_econ_unit", "MPG")
+        cells = [
+            ("COOLANT", fmt(data.get("coolant_temp"), "{:.0f}"), "C"),
+            ("BOOST", fmt(data.get("boost_bar"), "{:+.3f}"), "Bar"),
+            ("BATTERY", fmt(data.get("battery"), "{:.1f}"), "V"),
+            ("INJ QTY", fmt(data.get("inj_qty"), "{:.1f}"), "mg"),
+            ("MAF", fmt(data.get("maf"), "{:.1f}"), "kg/h"),
+            ("AFR", fmt(data.get("afr"), "{:.1f}"), ""),
+            ("FUEL ECON", fmt(data.get("fuel_econ"), "{:.1f}"), econ_unit),
+            ("AIR TEMP", fmt(data.get("air_temp"), "{:.0f}"), "C"),
+        ]
+        cw = W // 4
+        for i, (label, value, unit) in enumerate(cells):
+            cx = (i % 4) * cw
+            cy = CELL_Y0 + (i // 4) * (CELL_H + 2)
+            pygame.draw.rect(sc, CELL, (cx + 1, cy, cw - 2, CELL_H))
+            pygame.draw.rect(sc, LINE, (cx + 1, cy, cw - 2, CELL_H), 1)
+
+            lab = self.f_lbl.render(label, True, DIM)
+            sc.blit(lab, (cx + 9, cy + 8))
+
+            val = self.f_cell.render(value, True, WHITE)
+            uni = self.f_lbl.render(unit, True, DIM) if unit else None
+            uw = uni.get_width() + 5 if uni else 0
+            vx = cx + cw - 10 - uw - val.get_width()
+            vy = cy + CELL_H - val.get_height() - 9
+            sc.blit(val, (vx, vy))
+            if uni:
+                sc.blit(uni, (cx + cw - 10 - uni.get_width(),
+                              cy + CELL_H - uni.get_height() - 11))
+
+    # ---- raw page -------------------------------------------------------
+    def _draw_raw_page(self, sc, data):
+        head_h = 26
+        pygame.draw.rect(sc, PANEL, (0, 0, W, head_h))
+        pygame.draw.line(sc, LINE, (0, head_h), (W, head_h), 1)
+        cols = [(8, "SENSOR"), (150, "PID"), (200, "FORMULA"),
+                (420, "VALUE"), (560, "RAW"), (690, "UNIT")]
+        for x, title in cols:
+            sc.blit(self.f_lbl.render(title, True, DIM), (x, 7))
+
+        row_h = 29
+        top = head_h + 2
+        area = STATUS_Y - top
+        visible = area // row_h
+        total = len(self.sensor_names)
+        self.scroll = max(0, min(self.scroll, max(0, total - visible)))
+
+        for i in range(visible):
+            idx = i + self.scroll
+            if idx >= total:
+                break
+            name = self.sensor_names[idx]
+            sd = self.sensors[name]
+            y = top + i * row_h
+            if i % 2 == 0:
+                pygame.draw.rect(sc, PANEL, (0, y, W, row_h))
+
+            value = data.get(name)
+            raw = data.get(name + "_raw")
+            vcol = WHITE if value is not None else DIM
+
+            sc.blit(self.f_row.render(name[:18], True, (150, 158, 190)), (8, y + 7))
+            sc.blit(self.f_row.render("0x%02X" % sd.pid, True, DIM), (150, y + 7))
+            sc.blit(self.f_row.render(sd.formula_text[:26], True, (90, 96, 130)),
+                    (200, y + 7))
+            sc.blit(self.f_row.render(fmt(value, "{:.3f}"), True, vcol), (420, y + 7))
+            sc.blit(self.f_row.render("--" if raw is None else str(raw), True, CYAN),
+                    (560, y + 7))
+            sc.blit(self.f_row.render(sd.unit, True, DIM), (690, y + 7))
+
+        if total > visible:
+            bar_h = max(20, int(area * visible / float(total)))
+            bar_y = top + int(area * self.scroll / float(total))
+            pygame.draw.rect(sc, LINE, (W - 4, top, 3, area))
+            pygame.draw.rect(sc, DIM, (W - 4, bar_y, 3, bar_h))
+
+    # ---- status bar -----------------------------------------------------
+    def _draw_status(self, sc, state):
+        pygame.draw.rect(sc, (4, 4, 9), (0, STATUS_Y, W, H - STATUS_Y))
+        pygame.draw.line(sc, LINE, (0, STATUS_Y), (W, STATUS_Y), 1)
+
+        info = {
+            ConnectionState.DISCONNECTED: (ERR_C, "NO ECU - check cable"),
+            ConnectionState.CONNECTING: (WARN_C, ""),
+            ConnectionState.CONNECTED: (OK_C, "TD5 ECU CONNECTED"),
+            ConnectionState.TIMEOUT: (WARN_C, "Timed out"),
+            ConnectionState.DEMO: (DEMO_C, "DEMO MODE"),
+        }
+        colour, message = info.get(state, (DIM, "-"))
+        if state is ConnectionState.CONNECTING:
+            left = max(0, self._deadline - time.monotonic())
+            message = "Connecting... %ds" % int(left)
+
+        cy = STATUS_Y + (H - STATUS_Y) // 2
+        pygame.draw.circle(sc, colour, (18, cy), 6)
+        sc.blit(self.f_small.render(message, True, colour), (32, cy - 7))
+
+        if self.logger.active:
+            usb_txt = "REC %s  %d rows" % (self.logger.filename[:22], self.logger.rows)
+            usb_col = OK_C
+        elif self.logger.usb_present:
+            usb_txt, usb_col = "USB mounted", WARN_C
+        else:
+            usb_txt, usb_col = "No USB", DIM
+        sc.blit(self.f_small.render(usb_txt, True, usb_col), (250, cy - 7))
+
+        buttons = [
+            ("PAGE", (0, 46, 92), (0, 110, 190), "page"),
+            ("CONNECT", (0, 40, 104), (0, 96, 190), "conn"),
+            ("POWER", (84, 0, 14), (190, 28, 40), "pwr"),
+        ]
+        bw, gap = 104, 6
+        x = W - (bw * 3 + gap * 2) - 8
+        for label, fill, edge, key in buttons:
+            rect = pygame.Rect(x, cy - 15, bw, 30)
+            pygame.draw.rect(sc, fill, rect, border_radius=4)
+            pygame.draw.rect(sc, edge, rect, 1, border_radius=4)
+            text = self.f_btn.render(label, True, WHITE)
+            sc.blit(text, (x + (bw - text.get_width()) // 2,
+                           cy - text.get_height() // 2))
+            if key == "page":
+                self.r_page = rect
+            elif key == "conn":
+                self.r_conn = rect
+            else:
+                self.r_pwr = rect
+            x += bw + gap
+
+    # ---- modals ---------------------------------------------------------
+    def _draw_modal(self, sc, state):
+        shade = pygame.Surface((W, H), pygame.SRCALPHA)
+        shade.fill((0, 0, 0, 205))
+        sc.blit(shade, (0, 0))
+        if self.modal is Modal.POWER:
+            self._modal_power(sc)
+        else:
+            self._modal_connect(sc, state)
+
+    def _button(self, sc, rect, fill, label, text_col=WHITE):
+        pygame.draw.rect(sc, fill, rect, border_radius=7)
+        surf = self.f_mb.render(label, True, text_col)
+        sc.blit(surf, (rect.x + (rect.w - surf.get_width()) // 2,
+                       rect.y + (rect.h - surf.get_height()) // 2))
+
+    def _modal_power(self, sc):
+        mw, mh = 380, 206
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+        title = self.f_mh.render("Power Options", True, WHITE)
+        sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 14))
+        pygame.draw.line(sc, LINE, (mx + 18, my + 50), (mx + mw - 18, my + 50), 1)
+
+        r_close = pygame.Rect(mx + 18, my + 66, 160, 46)
+        r_shut = pygame.Rect(mx + mw - 178, my + 66, 160, 46)
+        r_cancel = pygame.Rect(mx + 18, my + 124, mw - 36, 38)
+        self._button(sc, r_close, (112, 56, 0), "Close App")
+        self._button(sc, r_shut, (120, 0, 16), "Shutdown Pi")
+        self._button(sc, r_cancel, DARK, "Cancel", DIM)
+        self.modal_rects = {"close": r_close, "shutdown": r_shut, "cancel": r_cancel}
+
+    def _modal_connect(self, sc, state):
+        mw, mh = 470, 266
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+        title = self.f_mh.render("ECU Connection", True, WHITE)
+        sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 13))
+        pygame.draw.line(sc, LINE, (mx + 18, my + 46), (mx + mw - 18, my + 46), 1)
+
+        info = {
+            ConnectionState.DISCONNECTED: (ERR_C, "Not connected"),
+            ConnectionState.CONNECTING: (WARN_C, "Connecting..."),
+            ConnectionState.CONNECTED: (OK_C, "Live - ECU connected"),
+            ConnectionState.TIMEOUT: (WARN_C, "Timed out"),
+            ConnectionState.DEMO: (DEMO_C, "Demo mode"),
+        }
+        colour, message = info.get(state, (DIM, "-"))
+        pygame.draw.circle(sc, colour, (mx + 26, my + 66), 6)
+        sc.blit(self.f_small.render(message, True, colour), (mx + 40, my + 59))
+
+        sc.blit(self.f_small.render("Detected devices:", True, DIM), (mx + 18, my + 90))
+        devices = detect_devices()
+        if devices:
+            for i, dev in enumerate(devices[:3]):
+                dot = OK_C if dev["type"] == "ftdi" else DIM
+                pygame.draw.circle(sc, dot, (mx + 28, my + 116 + i * 21), 4)
+                sc.blit(self.f_small.render(dev["label"][:46], True, (160, 170, 200)),
+                        (mx + 40, my + 109 + i * 21))
+        else:
+            sc.blit(self.f_small.render("none found", True, (130, 70, 70)),
+                    (mx + 28, my + 114))
+
+        connected = state is ConnectionState.CONNECTED
+        bw, bh = 134, 40
+        by = my + mh - 54
+        r_action = pygame.Rect(mx + 16, by, bw, bh)
+        r_demo = pygame.Rect(mx + mw // 2 - bw // 2, by, bw, bh)
+        r_cancel = pygame.Rect(mx + mw - 16 - bw, by, bw, bh)
+        self._button(sc, r_action,
+                     (120, 0, 16) if connected else (0, 52, 124),
+                     "Disconnect" if connected else "Reconnect")
+        self._button(sc, r_demo, (38, 38, 100), "Demo Mode")
+        self._button(sc, r_cancel, DARK, "Cancel", DIM)
+        self.modal_rects = {
+            "disconnect" if connected else "reconnect": r_action,
+            "demo": r_demo,
+            "cancel": r_cancel,
+        }
+
+
+if __name__ == "__main__":
+    Dashboard().run()
