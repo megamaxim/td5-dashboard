@@ -101,9 +101,9 @@ class FramebufferScreen:
         self.red_off = var.red.offset
         self.blue_off = var.blue.offset
 
-        if self.bpp != 32:
+        if self.bpp not in (16, 32):
             raise RuntimeError(
-                "framebuffer is %d bpp; only 32 bpp is supported" % self.bpp)
+                "framebuffer is %d bpp; only 16 and 32 are supported" % self.bpp)
 
         self._map = mmap.mmap(self._fd, self.stride * self.fb_h,
                               mmap.MAP_SHARED,
@@ -113,15 +113,30 @@ class FramebufferScreen:
         self.width = min(width, self.fb_w)
         self.height = min(height, self.fb_h)
 
-        # Byte order of a 32-bit pixel in memory. On the Pi's vc4drmfb this
-        # is XRGB8888 little-endian, i.e. B,G,R,X on disk.
+        # Build a pygame Surface whose pixels are laid out exactly like the
+        # framebuffer's. Get this right and every frame is a plain memcpy
+        # with no colour conversion at all.
+        def mask(field):
+            return ((1 << field.length) - 1) << field.offset
+
+        masks = (mask(var.red), mask(var.green), mask(var.blue),
+                 mask(var.transp) if var.transp.length else 0)
+
+        try:
+            self.surface = pygame.Surface(
+                (self.width, self.height), 0, self.bpp, masks)
+            self._direct = True
+        except (ValueError, pygame.error):
+            # Could not match the layout, so convert on the way out instead
+            self.surface = pygame.Surface((self.width, self.height), 0, 32)
+            self._direct = False
+
         self._swap_rb = (self.red_off < self.blue_off)
 
-        self.surface = pygame.Surface((self.width, self.height), 0, 32)
-
-        print("[fb] %s  %dx%d  %dbpp  stride=%d  %s"
+        print("[fb] %s  %dx%d  %dbpp  stride=%d  masks=%s  %s"
               % (device, self.fb_w, self.fb_h, self.bpp, self.stride,
-                 "BGRX" if self._swap_rb else "RGBX"))
+                 "/".join("%04X" % m for m in masks[:3]),
+                 "direct" if self._direct else "converted"))
 
     # -- make it usable anywhere a Surface is expected --------------------
     def __getattr__(self, name):
@@ -132,26 +147,31 @@ class FramebufferScreen:
 
     # -- output -----------------------------------------------------------
     def flip(self):
-        fmt = "BGRX" if self._swap_rb else "RGBX"
-        try:
-            raw = pygame.image.tostring(self.surface, fmt)
-        except ValueError:
-            # Older pygame may not know BGRX; fall back and swap by hand
-            raw = pygame.image.tostring(self.surface, "RGBX")
-            if self._swap_rb:
-                buf = bytearray(raw)
-                buf[0::4], buf[2::4] = buf[2::4], buf[0::4]
-                raw = bytes(buf)
+        if self._direct:
+            # Surface already matches the framebuffer layout
+            raw = self.surface.get_buffer().raw
+            src_pitch = self.surface.get_pitch()
+        else:
+            fmt = "BGRX" if self._swap_rb else "RGBX"
+            try:
+                raw = pygame.image.tostring(self.surface, fmt)
+            except ValueError:
+                raw = pygame.image.tostring(self.surface, "RGBX")
+                if self._swap_rb:
+                    buf = bytearray(raw)
+                    buf[0::4], buf[2::4] = buf[2::4], buf[0::4]
+                    raw = bytes(buf)
+            src_pitch = self.width * 4
 
-        row_bytes = self.width * 4
-        if self.stride == row_bytes and self.height == self.fb_h:
+        row_bytes = min(src_pitch, self.stride)
+        if src_pitch == self.stride and self.height == self.fb_h:
             self._map.seek(0)
-            self._map.write(raw)
+            self._map.write(raw[:self.stride * self.fb_h])
         else:
             for y in range(self.height):
-                start = y * self.stride
-                self._map[start:start + row_bytes] = \
-                    raw[y * row_bytes:(y + 1) * row_bytes]
+                dst = y * self.stride
+                src = y * src_pitch
+                self._map[dst:dst + row_bytes] = raw[src:src + row_bytes]
 
     def clear(self):
         self._map.seek(0)

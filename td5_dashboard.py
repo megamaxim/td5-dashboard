@@ -272,14 +272,17 @@ class Dashboard:
 
     def _start_framebuffer(self):
         """Render to /dev/fb0 instead of going through SDL."""
+        previous = os.environ.get("SDL_VIDEODRIVER")
         try:
             import fb_output
             if not fb_output.available():
                 print("[dash] /dev/fb0 missing or not writable")
                 return False
+            # pygame still needs a video subsystem for fonts and events, but
+            # it must not try to own the screen - that is our job here.
             os.environ["SDL_VIDEODRIVER"] = "dummy"
             pygame.init()
-            pygame.display.set_mode((W, H))      # keeps pygame internals happy
+            pygame.display.set_mode((W, H))
             self.fb = fb_output.FramebufferScreen(W, H)
             self.screen = self.fb.surface
             pygame.mouse.set_visible(False)
@@ -287,6 +290,18 @@ class Dashboard:
             return True
         except Exception as exc:
             print("[dash] framebuffer init failed: %s" % exc)
+            # Put the environment back so a later SDL attempt is not
+            # silently pinned to the dummy driver.
+            if previous is None:
+                os.environ.pop("SDL_VIDEODRIVER", None)
+            else:
+                os.environ["SDL_VIDEODRIVER"] = previous
+            try:
+                pygame.display.quit()
+                pygame.quit()
+            except Exception:
+                pass
+            self.fb = None
             return False
 
     def _present(self):
