@@ -167,21 +167,32 @@ class TouchReader:
     def _run(self):
         import select
         buf = b""
-        while not self._stop.is_set():
-            try:
-                ready, _, _ = select.select([self._fd], [], [], 0.2)
-                if not ready:
+        try:
+            while not self._stop.is_set():
+                fd = self._fd
+                if fd is None:
+                    break
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.2)
+                    if not ready:
+                        continue
+                    chunk = os.read(fd, _EVENT_SIZE * 32)
+                except (OSError, ValueError):
+                    # fd closed from under us during shutdown, or a
+                    # transient read error - either way, re-check the flag
+                    if self._stop.is_set():
+                        break
                     continue
-                chunk = os.read(self._fd, _EVENT_SIZE * 32)
-            except (OSError, ValueError):
-                continue
-            if not chunk:
-                continue
-            buf += chunk
-            while len(buf) >= _EVENT_SIZE:
-                packet, buf = buf[:_EVENT_SIZE], buf[_EVENT_SIZE:]
-                _, _, etype, code, value = struct.unpack(_EVENT_FMT, packet)
-                self._handle(etype, code, value)
+                if not chunk:
+                    continue
+
+                buf += chunk
+                while len(buf) >= _EVENT_SIZE:
+                    packet, buf = buf[:_EVENT_SIZE], buf[_EVENT_SIZE:]
+                    _, _, etype, code, value = struct.unpack(_EVENT_FMT, packet)
+                    self._handle(etype, code, value)
+        finally:
+            self._close_fd()
 
     def _handle(self, etype, code, value):
         if etype == EV_ABS:
@@ -207,11 +218,14 @@ class TouchReader:
         except Exception:
             pass
 
-    def stop(self):
-        self._stop.set()
-        if self._fd is not None:
+    def _close_fd(self):
+        fd, self._fd = self._fd, None
+        if fd is not None:
             try:
-                os.close(self._fd)
+                os.close(fd)
             except OSError:
                 pass
-            self._fd = None
+
+    def stop(self):
+        """Ask the reader to finish; it closes its own descriptor."""
+        self._stop.set()
