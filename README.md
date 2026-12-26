@@ -118,6 +118,28 @@ Mouse clicks work as touches, so the buttons and dialogs can be tested too.
 
 ---
 
+## How the screen is driven
+
+The dashboard writes straight to the Linux framebuffer (`/dev/fb0`) rather
+than letting SDL own the display.
+
+That is deliberate. SDL2's `kmsdrm` backend needs DRM mastership and a virtual
+terminal switched into graphics mode. On a Pi 5 under systemd it frequently
+gets neither, and when that happens it does not complain — it reports the
+right driver, opens the right card, raises no error, and displays nothing at
+all. Hours disappear into that. The framebuffer has none of those
+requirements and always scans out.
+
+`fb_output.py` reads the real geometry and colour masks through
+`FBIOGET_VSCREENINFO`, then builds a pygame surface with that exact pixel
+layout, so each frame is a plain memory copy. On this panel that is 16bpp
+RGB565 at 1024x600 — about 35 MB/s at 30 fps, which a Pi 5 does not notice.
+
+Override with `TD5_VIDEO=sdl` to try SDL, or `TD5_VIDEO=fb` to force the
+framebuffer.
+
+---
+
 ## Bench testing without the car
 
 Skip the 60 second ECU wait and go straight to simulated data:
@@ -201,6 +223,8 @@ findmnt /media/td5usb
 | `sensors.cfg` | **edit this** to calibrate — untracked, created on first run |
 | `update.sh` | pull latest code and restart |
 | `preview.py` | desktop simulator, no Pi needed |
+| `fb_output.py` | framebuffer output path |
+| `fix-display.sh` | reinstall just the service unit |
 | `csv_logger.py` | USB stick logging |
 | `install.sh` | one-shot installer |
 | `logo.png` | optional splash image |
@@ -211,7 +235,7 @@ findmnt /media/td5usb
 
 | Symptom | Check |
 |---------|-------|
-| black screen | `journalctl -u td5-dashboard -f`; confirm `/dev/dri/card*` exists |
+| black screen | `journalctl -u td5-dashboard -f`; check it printed a `[fb]` line |
 | `EGL not initialized` | Mesa drivers missing: `sudo apt install libgl1-mesa-dri libegl1 libgles2 libgbm1` |
 | console login showing over the dashboard | `sudo systemctl disable --now getty@tty1` |
 | runs with no error but screen stays blank | SDL opened the render-only DRM card. The dashboard auto-detects the right one; to force it, `SDL_KMSDRM_DEVICE_INDEX=1`. Check which card has the output with `modetest -M vc4 -c \| grep connected` |
