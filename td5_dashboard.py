@@ -159,6 +159,7 @@ class Dashboard:
         simulator renders exactly the same code the Pi runs.
         """
         self.preview = preview
+        self.fb = None
         self._init_display()
         self._init_fonts()
         self._load_logo()
@@ -222,7 +223,28 @@ class Dashboard:
         return None
 
     def _init_display(self):
-        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        """
+        Three ways to get pixels on the panel, tried in order.
+
+        TD5_VIDEO=fb      force the framebuffer path
+        TD5_VIDEO=sdl     force SDL even if it misbehaves
+        unset             SDL first, framebuffer if SDL gives nothing
+
+        The framebuffer path exists because SDL's kmsdrm backend needs DRM
+        mastership and a VT in graphics mode. Under systemd it often cannot
+        get either, and when that happens it fails silently - right driver,
+        no error, blank screen. /dev/fb0 always scans out.
+        """
+        mode = os.environ.get("TD5_VIDEO", "").strip().lower()
+        desktop = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        self.fb = None
+
+        if mode == "fb" and not desktop:
+            if self._start_framebuffer():
+                return
+            print("[dash] framebuffer unavailable, falling back to SDL")
+
+        if not desktop:
             os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
             if "SDL_KMSDRM_DEVICE_INDEX" not in os.environ:
                 card = self._find_display_card()
@@ -231,13 +253,48 @@ class Dashboard:
                     print("[dash] using DRM card%d (has a connected output)" % card)
                 else:
                     print("[dash] WARNING: no connected DRM output found")
-        pygame.init()
+
         try:
-            self.screen = pygame.display.set_mode((W, H), pygame.NOFRAME)
-        except pygame.error:
-            self.screen = pygame.display.set_mode((W, H))
+            pygame.init()
+            try:
+                self.screen = pygame.display.set_mode((W, H), pygame.NOFRAME)
+            except pygame.error:
+                self.screen = pygame.display.set_mode((W, H))
+            print("[dash] SDL video driver: %s" % pygame.display.get_driver())
+        except pygame.error as exc:
+            print("[dash] SDL could not open a display: %s" % exc)
+            if desktop or mode == "sdl" or not self._start_framebuffer():
+                raise
+            return
+
         pygame.display.set_caption("TD5")
         pygame.mouse.set_visible(False)
+
+    def _start_framebuffer(self):
+        """Render to /dev/fb0 instead of going through SDL."""
+        try:
+            import fb_output
+            if not fb_output.available():
+                print("[dash] /dev/fb0 missing or not writable")
+                return False
+            os.environ["SDL_VIDEODRIVER"] = "dummy"
+            pygame.init()
+            pygame.display.set_mode((W, H))      # keeps pygame internals happy
+            self.fb = fb_output.FramebufferScreen(W, H)
+            self.screen = self.fb.surface
+            pygame.mouse.set_visible(False)
+            print("[dash] drawing straight to the framebuffer")
+            return True
+        except Exception as exc:
+            print("[dash] framebuffer init failed: %s" % exc)
+            return False
+
+    def _present(self):
+        """Push the finished frame to whichever output we are using."""
+        if self.fb is not None:
+            self.fb.flip()
+        else:
+            pygame.display.flip()
 
     def _init_fonts(self):
         mono = ["dejavusansmono", "liberationmono", "couriernew", None]
@@ -446,7 +503,7 @@ class Dashboard:
                          border_radius=3)
         lbl = self.f_small.render("TD5 Dashboard  v4.0", True, DIM)
         sc.blit(lbl, (W // 2 - lbl.get_width() // 2, bar_y + 14))
-        pygame.display.flip()
+        self._present()
 
     # ---- main draw ------------------------------------------------------
     def _draw(self, data, state):
@@ -459,7 +516,7 @@ class Dashboard:
         self._draw_status(sc, state)
         if self.modal is not Modal.NONE:
             self._draw_modal(sc, state)
-        pygame.display.flip()
+        self._present()
 
     # ---- gauge page -----------------------------------------------------
     def _draw_gauge_page(self, sc, data):
