@@ -160,16 +160,31 @@ Wants=systemd-udev-settle.service
 Type=simple
 User=$APP_USER
 Group=$APP_USER
-SupplementaryGroups=video render input dialout
+SupplementaryGroups=video render input dialout tty
 WorkingDirectory=$APP_DIR
 Environment=SDL_VIDEODRIVER=kmsdrm
 Environment=PYTHONUNBUFFERED=1
+
+# SDL's kmsdrm backend puts the virtual terminal into graphics mode so the
+# kernel console stops scanning out. Without a real VT it skips that step,
+# reports no error, and fbcon simply paints over everything it draws. Giving
+# the service tty1 is what makes the display actually appear.
+TTYPath=/dev/tty1
+StandardInput=tty-force
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+
+# Belt and braces: unbind the framebuffer console before starting so nothing
+# can repaint the screen underneath us, and put it back afterwards.
 ExecStartPre=/bin/sh -c 'for i in \$(seq 1 20); do [ -e /dev/dri/card0 ] || [ -e /dev/dri/card1 ] && exit 0; sleep 0.5; done; exit 0'
+ExecStartPre=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" \$v/name 2>/dev/null && echo 0 > \$v/bind; done'
+ExecStopPost=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" \$v/name 2>/dev/null && echo 1 > \$v/bind; done'
 ExecStart=$APP_DIR/venv/bin/python $APP_DIR/td5_dashboard.py
 Restart=on-failure
 RestartSec=5
-StandardOutput=journal
-StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
