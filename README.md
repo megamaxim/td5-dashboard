@@ -221,6 +221,25 @@ calibration run — you then see exactly what the ECU reports.
 
 ---
 
+## Recording a log
+
+Press **RECORD** in the status bar. You are asked where the file should go —
+any mounted USB stick, or the Pi's own storage at `~/td5_logs` — and then for
+a name, using an on-screen keyboard. A sensible default name is filled in, so
+you can just press START.
+
+While recording, the button becomes a pulsing **STOP** and the status bar
+shows the file name, elapsed time and row count. Press STOP to close the file.
+
+Nothing is recorded until you ask for it, and an existing file is never
+overwritten: a clashing name gets a timestamp appended.
+
+The name is sanitised before use — anything other than letters, digits,
+space, dot, underscore and hyphen is dropped, and `.csv` is appended if you
+leave it off.
+
+---
+
 ## CSV logging
 
 Every row carries the timestamp, elapsed seconds, each scaled value, each raw

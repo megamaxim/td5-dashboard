@@ -12,6 +12,7 @@ zone colours (green stays green, amber stays amber, red stays red).
 
 import math
 import os
+from datetime import datetime
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ from enum import Enum, auto
 
 import pygame
 
-from csv_logger import CSVLogger
+from csv_logger import CSVLogger, list_drives, safe_filename
 from sensor_config import load_sensors
 from td5_comms import ConnectionState, TD5Comms, detect_devices
 
@@ -49,6 +50,7 @@ WARN_C = (200, 128, 0)
 ERR_C = (190, 32, 32)
 DEMO_C = (86, 86, 190)
 CYAN = (0, 198, 224)
+REC_C = (235, 45, 70)
 
 # ---- band geometry ------------------------------------------------------
 BX0, BX1 = 44, 980          # left and right ends of the band
@@ -119,19 +121,29 @@ class Modal(Enum):
     NONE = auto()
     POWER = auto()
     CONNECT = auto()
+    DRIVE = auto()
+    KEYBOARD = auto()
 
 
 class _NullLogger:
     """Stand-in for CSVLogger when running under preview.py."""
-    active = False
-    usb_present = False
+    recording = False
     rows = 0
     filename = ""
+    path = None
+    error = None
+    elapsed = 0.0
 
     def update(self, data):
         pass
 
+    def start(self, directory, filename):
+        return False
+
     def stop(self):
+        pass
+
+    def shutdown(self):
         pass
 
 
@@ -187,9 +199,17 @@ class Dashboard:
             extra_names=["boost_bar", "fuel_lph", "fuel_econ", "afr"],
         )
 
+        self.r_rec = pygame.Rect(0, 0, 1, 1)
         self.r_page = pygame.Rect(0, 0, 1, 1)
         self.r_conn = pygame.Rect(0, 0, 1, 1)
         self.r_pwr = pygame.Rect(0, 0, 1, 1)
+
+        # RECORD flow: pick a drive, then type a name
+        self.drive_list = []
+        self.drive_rects = []
+        self.chosen_drive = None
+        self.kb_text = ""
+        self.kb_rects = {}
 
         self.comms = None
         self.thread = None
@@ -448,6 +468,26 @@ class Dashboard:
     def _on_touch(self, pos):
         if self.in_splash:
             return
+        if self.modal is Modal.DRIVE:
+            for idx, rect in enumerate(self.drive_rects):
+                if rect.collidepoint(pos):
+                    self.chosen_drive = self.drive_list[idx]
+                    self.kb_text = datetime.now().strftime("log_%d%b_%H%M").lower()
+                    self.modal = Modal.KEYBOARD
+                    return
+            for name, rect in self.modal_rects.items():
+                if rect and rect.collidepoint(pos):
+                    self._modal_action(name)
+                    return
+            return
+
+        if self.modal is Modal.KEYBOARD:
+            for key, rect in self.kb_rects.items():
+                if rect.collidepoint(pos):
+                    self._keyboard_key(key)
+                    return
+            return
+
         if self.modal != Modal.NONE:
             for name, rect in self.modal_rects.items():
                 if rect and rect.collidepoint(pos):
@@ -461,6 +501,8 @@ class Dashboard:
         elif self.r_conn.collidepoint(pos):
             self.modal = Modal.CONNECT
             self.modal_rects = {}
+        elif self.r_rec.collidepoint(pos):
+            self._record_button()
         elif self.r_page.collidepoint(pos):
             self._toggle_page()
         elif self.page is Page.RAW:
@@ -468,6 +510,37 @@ class Dashboard:
                 self.scroll = max(0, self.scroll - 1)
             else:
                 self.scroll += 1
+
+    def _record_button(self):
+        """RECORD starts the drive picker; STOP ends the recording."""
+        if self.logger.recording:
+            self.logger.stop()
+            return
+        self.drive_list = list_drives()
+        self.chosen_drive = None
+        self.modal = Modal.DRIVE
+        self.modal_rects = {}
+
+    def _keyboard_key(self, key):
+        if key == "__cancel__":
+            self.modal = Modal.NONE
+            self.kb_text = ""
+        elif key == "__back__":
+            self.kb_text = self.kb_text[:-1]
+        elif key == "__clear__":
+            self.kb_text = ""
+        elif key == "__space__":
+            if len(self.kb_text) < 40:
+                self.kb_text += " "
+        elif key == "__ok__":
+            if self.chosen_drive:
+                ok = self.logger.start(self.chosen_drive["path"], self.kb_text)
+                if not ok:
+                    print("[dash] could not start recording")
+            self.modal = Modal.NONE
+            self.kb_text = ""
+        elif len(self.kb_text) < 40:
+            self.kb_text += key
 
     def _toggle_page(self):
         self.page = Page.RAW if self.page is Page.GAUGE else Page.GAUGE
@@ -490,7 +563,7 @@ class Dashboard:
     def _quit(self):
         if self.comms:
             self.comms.stop()
-        self.logger.stop()
+        self.logger.shutdown()
         if self.touch:
             self.touch.stop()
         if self.fb:
@@ -501,7 +574,7 @@ class Dashboard:
     def _shutdown(self):
         if self.comms:
             self.comms.stop()
-        self.logger.stop()
+        self.logger.shutdown()
         if self.touch:
             self.touch.stop()
         if self.fb:
@@ -730,30 +803,54 @@ class Dashboard:
         pygame.draw.circle(sc, colour, (22, cy), 7)
         sc.blit(self.f_small.render(message, True, colour), (40, cy - 9))
 
-        if self.logger.active:
-            usb_txt = "REC %s  %d rows" % (self.logger.filename[:22], self.logger.rows)
-            usb_col = OK_C
-        elif self.logger.usb_present:
-            usb_txt, usb_col = "USB mounted", WARN_C
-        else:
-            usb_txt, usb_col = "No USB", DIM
-        sc.blit(self.f_small.render(usb_txt, True, usb_col), (330, cy - 9))
+        # Work out where the buttons start before drawing anything next to
+        # them, so the status text can be right-aligned and never clipped.
+        bw, gap = 122, 7
+        btn_x0 = W - (bw * 4 + gap * 3) - 10
 
+        if self.logger.recording:
+            mins, secs = divmod(int(self.logger.elapsed), 60)
+            name = self.logger.filename
+            if len(name) > 14:
+                name = name[:12] + ".."
+            rec_txt = "%s  %d:%02d  %dr" % (name, mins, secs, self.logger.rows)
+            rec_col = REC_C
+        elif self.logger.error:
+            rec_txt, rec_col = self.logger.error[:26], ERR_C
+        else:
+            rec_txt, rec_col = "not recording", DIM
+        rec_surf = self.f_small.render(rec_txt, True, rec_col)
+        sc.blit(rec_surf, (btn_x0 - rec_surf.get_width() - 14, cy - 9))
+
+        recording = self.logger.recording
         buttons = [
+            ("STOP" if recording else "RECORD",
+             (150, 0, 20) if recording else (54, 10, 18),
+             (240, 40, 60) if recording else (150, 40, 60), "rec"),
             ("PAGE", (0, 46, 92), (0, 110, 190), "page"),
             ("CONNECT", (0, 40, 104), (0, 96, 190), "conn"),
             ("POWER", (84, 0, 14), (190, 28, 40), "pwr"),
         ]
-        bw, gap = 132, 8
-        x = W - (bw * 3 + gap * 2) - 12
+        x = btn_x0
         for label, fill, edge, key in buttons:
             rect = pygame.Rect(x, cy - 19, bw, 38)
+            # a recording button pulses so it is obvious from a glance
+            if key == "rec" and recording and \
+                    math.sin(time.monotonic() * 4.0) > 0:
+                fill = (205, 0, 28)
             pygame.draw.rect(sc, fill, rect, border_radius=4)
             pygame.draw.rect(sc, edge, rect, 1, border_radius=4)
             text = self.f_btn.render(label, True, WHITE)
-            sc.blit(text, (x + (bw - text.get_width()) // 2,
-                           cy - text.get_height() // 2))
-            if key == "page":
+            tx = x + (bw - text.get_width()) // 2
+            if key == "rec":
+                dot_x = x + 13
+                pygame.draw.circle(sc, (255, 70, 90) if recording else (170, 50, 70),
+                                   (dot_x, cy), 6)
+                tx = x + 26 + (bw - 26 - text.get_width()) // 2
+            sc.blit(text, (tx, cy - text.get_height() // 2))
+            if key == "rec":
+                self.r_rec = rect
+            elif key == "page":
                 self.r_page = rect
             elif key == "conn":
                 self.r_conn = rect
@@ -768,6 +865,10 @@ class Dashboard:
         sc.blit(shade, (0, 0))
         if self.modal is Modal.POWER:
             self._modal_power(sc)
+        elif self.modal is Modal.DRIVE:
+            self._modal_drive(sc)
+        elif self.modal is Modal.KEYBOARD:
+            self._modal_keyboard(sc)
         else:
             self._modal_connect(sc, state)
 
@@ -793,6 +894,120 @@ class Dashboard:
         self._button(sc, r_shut, (120, 0, 16), "Shutdown Pi")
         self._button(sc, r_cancel, DARK, "Cancel", DIM)
         self.modal_rects = {"close": r_close, "shutdown": r_shut, "cancel": r_cancel}
+
+    # ---- drive picker ---------------------------------------------------
+    def _modal_drive(self, sc):
+        mw, mh = 620, 400
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+
+        title = self.f_mh.render("Where should the log go?", True, WHITE)
+        sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 16))
+        pygame.draw.line(sc, LINE, (mx + 20, my + 54), (mx + mw - 20, my + 54), 1)
+
+        self.drive_rects = []
+        row_h, top = 62, my + 68
+
+        if not self.drive_list:
+            msg = self.f_mb.render("No writable drive found", True, ERR_C)
+            sc.blit(msg, (mx + (mw - msg.get_width()) // 2, my + 150))
+        for i, drive in enumerate(self.drive_list[:4]):
+            ry = top + i * (row_h + 6)
+            rect = pygame.Rect(mx + 20, ry, mw - 40, row_h)
+            usb = drive["kind"] == "usb"
+            pygame.draw.rect(sc, (16, 30, 52) if usb else (22, 22, 36),
+                             rect, border_radius=7)
+            pygame.draw.rect(sc, (0, 96, 180) if usb else (60, 60, 90),
+                             rect, 1, border_radius=7)
+
+            icon = OK_C if usb else DIM
+            pygame.draw.circle(sc, icon, (rect.x + 24, rect.centery), 7)
+
+            name = self.f_mb.render(drive["label"], True, WHITE)
+            sc.blit(name, (rect.x + 44, rect.y + 10))
+
+            free = drive["free_mb"]
+            detail = "%s   %s free" % (
+                drive["path"],
+                "%.1f GB" % (free / 1024.0) if free >= 1024 else "%d MB" % free)
+            sub = self.f_small.render(detail[:58], True, DIM)
+            sc.blit(sub, (rect.x + 44, rect.y + 34))
+            self.drive_rects.append(rect)
+
+        cancel = pygame.Rect(mx + 20, my + mh - 56, mw - 40, 40)
+        self._button(sc, cancel, DARK, "Cancel", DIM)
+        self.modal_rects = {"cancel": cancel}
+
+    # ---- on-screen keyboard ---------------------------------------------
+    KB_ROWS = [
+        "1234567890",
+        "qwertyuiop",
+        "asdfghjkl_",
+        "zxcvbnm-.",
+    ]
+
+    def _modal_keyboard(self, sc):
+        mw, mh = 980, 470
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+
+        where = self.chosen_drive["label"] if self.chosen_drive else ""
+        title = self.f_small.render("File name  —  saving to %s" % where, True, DIM)
+        sc.blit(title, (mx + 20, my + 12))
+
+        # text field
+        field = pygame.Rect(mx + 20, my + 34, mw - 40, 50)
+        pygame.draw.rect(sc, (6, 6, 14), field, border_radius=6)
+        pygame.draw.rect(sc, (0, 96, 180), field, 2, border_radius=6)
+        shown = safe_filename(self.kb_text) if self.kb_text else "(default name)"
+        txt = self.f_mb.render(shown, True, WHITE if self.kb_text else DIM)
+        sc.blit(txt, (field.x + 14, field.y + (field.h - txt.get_height()) // 2))
+        # caret
+        if self.kb_text and math.sin(time.monotonic() * 5) > 0:
+            caret_x = field.x + 14 + self.f_mb.size(self.kb_text)[0] + 2
+            pygame.draw.line(sc, WHITE, (caret_x, field.y + 10),
+                             (caret_x, field.y + field.h - 10), 2)
+
+        self.kb_rects = {}
+        kw, kh, gap = 88, 58, 7
+        start_y = my + 100
+
+        for r, row in enumerate(self.KB_ROWS):
+            row_w = len(row) * kw + (len(row) - 1) * gap
+            kx = mx + (mw - row_w) // 2
+            ky = start_y + r * (kh + gap)
+            for ch in row:
+                rect = pygame.Rect(kx, ky, kw, kh)
+                pygame.draw.rect(sc, (30, 32, 50), rect, border_radius=6)
+                pygame.draw.rect(sc, (58, 60, 88), rect, 1, border_radius=6)
+                glyph = self.f_mh.render(ch, True, WHITE)
+                sc.blit(glyph, (rect.centerx - glyph.get_width() // 2,
+                                rect.centery - glyph.get_height() // 2))
+                self.kb_rects[ch] = rect
+                kx += kw + gap
+
+        # action row
+        ay = start_y + len(self.KB_ROWS) * (kh + gap)
+        actions = [
+            ("__space__", "space", 300, (30, 32, 50), WHITE),
+            ("__back__", "back", 150, (52, 38, 20), WHITE),
+            ("__clear__", "clear", 150, (52, 38, 20), WHITE),
+            ("__cancel__", "cancel", 150, (48, 24, 28), (220, 150, 160)),
+            ("__ok__", "START", 180, (0, 110, 50), WHITE),
+        ]
+        total = sum(a[2] for a in actions) + gap * (len(actions) - 1)
+        ax = mx + (mw - total) // 2
+        for key, label, width, fill, colour in actions:
+            rect = pygame.Rect(ax, ay, width, kh)
+            pygame.draw.rect(sc, fill, rect, border_radius=6)
+            pygame.draw.rect(sc, (70, 72, 100), rect, 1, border_radius=6)
+            glyph = self.f_mb.render(label, True, colour)
+            sc.blit(glyph, (rect.centerx - glyph.get_width() // 2,
+                            rect.centery - glyph.get_height() // 2))
+            self.kb_rects[key] = rect
+            ax += width + gap
 
     def _modal_connect(self, sc, state):
         mw, mh = 470, 266
