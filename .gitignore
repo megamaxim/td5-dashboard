@@ -14,6 +14,7 @@ venv/
 # ---- runtime output ----
 *.csv
 *.log
+preview_out/
 
 # ---- optional local branding ----
 # Drop your own logo.png in the folder; it stays out of the repo.

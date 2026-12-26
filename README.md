@@ -67,6 +67,37 @@ Switch pages with the **PAGE** button or the Tab key.
 
 ---
 
+## Previewing on your PC
+
+You do not need the Pi to see layout changes. `preview.py` drives the real
+dashboard code with a simulated engine, so what you see is what the Pi renders.
+
+```bash
+pip install pygame pillow
+python preview.py
+```
+
+| Key | Action |
+|-----|--------|
+| space | pause / resume the engine simulation |
+| left / right | nudge RPM while paused |
+| r | jump to the rev limiter and watch it flash |
+| tab | switch gauge / raw page |
+| s | save a PNG of the current frame |
+| esc or q | quit |
+
+Other modes:
+
+```bash
+python preview.py --shots       # PNG stills of every screen -> preview_out/
+python preview.py --gif         # animated rev sweep -> preview_out/sweep.gif
+python preview.py --rpm 3200    # hold a fixed RPM
+```
+
+Mouse clicks work as touches, so the buttons and dialogs can be tested too.
+
+---
+
 ## Calibrating the sensors
 
 Only RPM, speed and battery voltage are confirmed against real TD5 ECUs.
@@ -119,6 +150,7 @@ Files land on the stick as `td5_log_YYYY-MM-DD_HH-MM-SS.csv`.
 | `sensors.default.cfg` | template, tracked by git |
 | `sensors.cfg` | **edit this** to calibrate — untracked, created on first run |
 | `update.sh` | pull latest code and restart |
+| `preview.py` | desktop simulator, no Pi needed |
 | `csv_logger.py` | USB stick logging |
 | `install.sh` | one-shot installer |
 | `logo.png` | optional splash image |

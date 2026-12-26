@@ -119,12 +119,32 @@ class Modal(Enum):
     CONNECT = auto()
 
 
+class _NullLogger:
+    """Stand-in for CSVLogger when running under preview.py."""
+    active = False
+    usb_present = False
+    rows = 0
+    filename = ""
+
+    def update(self, data):
+        pass
+
+    def stop(self):
+        pass
+
+
 class Dashboard:
     SPLASH_SECONDS = 3.5
     CONNECT_TIMEOUT = 60.0
 
     # ---- setup ----------------------------------------------------------
-    def __init__(self):
+    def __init__(self, preview=False):
+        """
+        preview=True builds the interface without touching hardware:
+        no ECU thread and no USB logging. Used by preview.py so the
+        simulator renders exactly the same code the Pi runs.
+        """
+        self.preview = preview
         self._init_display()
         self._init_fonts()
         self._load_logo()
@@ -146,7 +166,7 @@ class Dashboard:
         self._state = ConnectionState.DISCONNECTED
         self._deadline = 0.0
 
-        self.logger = CSVLogger(
+        self.logger = _NullLogger() if preview else CSVLogger(
             self.sensor_names,
             extra_names=["boost_bar", "fuel_lph", "fuel_econ", "afr"],
         )
@@ -157,7 +177,8 @@ class Dashboard:
 
         self.comms = None
         self.thread = None
-        self._start_comms(self.CONNECT_TIMEOUT)
+        if not preview:
+            self._start_comms(self.CONNECT_TIMEOUT)
         self.clock = pygame.time.Clock()
 
     def _init_display(self):
