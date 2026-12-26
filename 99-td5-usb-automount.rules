@@ -1,17 +1,24 @@
 # ============================================================
-#  Auto-mount a USB stick for TD5 CSV logging.
+#  Auto-mount a USB stick for TD5 logging.
 #
 #  Raspberry Pi OS Lite has no desktop session, so udisks2 is
 #  never triggered and removable media is never mounted. This
 #  rule does the job directly with systemd-mount.
 #
-#  Any FAT/exFAT/ext partition on a USB device is mounted at
-#  /media/td5usb, owned by UID/GID 1000 (the first user) so the
-#  dashboard can write to it without root.
+#  Matches BOTH layouts:
+#    /dev/sda1  a normal partitioned stick
+#    /dev/sda   a "superfloppy" - filesystem written straight
+#               to the device with no partition table, which
+#               plenty of pre-formatted sticks still use
+#
+#  Mounted at /media/td5usb, owned by UID/GID 1000 so the
+#  dashboard can write without root. FAT12/16/32 all report
+#  as vfat, so one rule covers the lot.
 #
 #  Installed to /etc/udev/rules.d/ by install.sh
 # ============================================================
 
+# ---- partitions ----
 ACTION=="add", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
   ENV{ID_FS_TYPE}=="vfat", \
   RUN+="/usr/bin/systemd-mount --no-block --collect --options=uid=1000,gid=1000,umask=000,flush $devnode /media/td5usb"
@@ -21,8 +28,26 @@ ACTION=="add", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
   RUN+="/usr/bin/systemd-mount --no-block --collect --options=uid=1000,gid=1000,umask=000 $devnode /media/td5usb"
 
 ACTION=="add", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
-  ENV{ID_FS_TYPE}=="ext4", \
+  ENV{ID_FS_TYPE}=="ntfs", \
+  RUN+="/usr/bin/systemd-mount --no-block --collect --options=uid=1000,gid=1000,umask=000 $devnode /media/td5usb"
+
+ACTION=="add", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  ENV{ID_FS_TYPE}=="ext4|ext3|ext2", \
   RUN+="/usr/bin/systemd-mount --no-block --collect $devnode /media/td5usb"
 
-ACTION=="remove", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+# ---- whole device, no partition table ----
+ACTION=="add", KERNEL=="sd[a-z]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  ENV{DEVTYPE}=="disk", ENV{ID_FS_TYPE}=="vfat", \
+  RUN+="/usr/bin/systemd-mount --no-block --collect --options=uid=1000,gid=1000,umask=000,flush $devnode /media/td5usb"
+
+ACTION=="add", KERNEL=="sd[a-z]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  ENV{DEVTYPE}=="disk", ENV{ID_FS_TYPE}=="exfat", \
+  RUN+="/usr/bin/systemd-mount --no-block --collect --options=uid=1000,gid=1000,umask=000 $devnode /media/td5usb"
+
+ACTION=="add", KERNEL=="sd[a-z]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  ENV{DEVTYPE}=="disk", ENV{ID_FS_TYPE}=="ext4|ext3|ext2", \
+  RUN+="/usr/bin/systemd-mount --no-block --collect $devnode /media/td5usb"
+
+# ---- removal ----
+ACTION=="remove", KERNEL=="sd[a-z]*", SUBSYSTEM=="block", \
   RUN+="/usr/bin/systemd-umount /media/td5usb"
