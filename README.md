@@ -1,7 +1,7 @@
 # TD5 Dashboard
 
 Land Rover TD5 engine dashboard for **Raspberry Pi 5**, **Debian Bookworm
-Lite 64-bit**, on an **800 x 480 DSI touchscreen**.
+Lite 64-bit**, on a **1024 x 600 HDMI touchscreen** (Elecrow 7 inch).
 
 Protocol work based on [hairyone/pyTD5Tester](https://github.com/hairyone/pyTD5Tester)
 (Apache-2.0) and [EA2EGA/Ekaitza_Itzali](https://github.com/EA2EGA/Ekaitza_Itzali) (BSD-2).
@@ -13,9 +13,29 @@ Protocol work based on [hairyone/pyTD5Tester](https://github.com/hairyone/pyTD5T
 | Item | Notes |
 |------|-------|
 | Raspberry Pi 5 | any RAM size |
-| 800x480 DSI touchscreen | ribbon cable to the DSI port, touch over the same cable or USB |
+| Elecrow 7in touchscreen, 1024x600 | **HDMI** for video, **USB** for touch |
 | VAG KKL diagnostic cable | **must** contain a genuine FTDI FT232R — check with `lsusb \| grep 0403` |
 | USB stick | FAT32, for data logging — optional |
+
+### A note on forcing the HDMI mode
+
+On the Pi 5 the old `hdmi_group`, `hdmi_mode` and `hdmi_cvt` lines in
+`config.txt` **do nothing**. Firmware no longer sets the video mode — the
+kernel KMS driver does, and it reads the mode from a `video=` argument on the
+kernel command line. The installer therefore appends this to
+`/boot/firmware/cmdline.txt`:
+
+```
+video=HDMI-A-1:1024x600M@60D
+```
+
+`HDMI-A-1` is the port nearest the USB-C power socket. If you used the other
+one, re-run with `TD5_HDMI_PORT=HDMI-A-2 bash install.sh`. A backup of the
+original cmdline is kept as `cmdline.txt.td5-backup`.
+
+Many Elecrow panels report correct EDID and work without forcing, but forcing
+costs nothing and removes the guesswork. To see what the kernel actually
+offers, run `modetest -c | grep -A3 connected`.
 
 A CH340 clone cable reports `1a86:7523` and will not work. The fast-init
 sequence needs FTDI bit-bang mode, which clones do not provide.
@@ -162,6 +182,7 @@ Files land on the stick as `td5_log_YYYY-MM-DD_HH-MM-SS.csv`.
 | Symptom | Check |
 |---------|-------|
 | black screen | `journalctl -u td5-dashboard -f`; confirm `/dev/dri/card*` exists |
+| wrong resolution or no picture | `modetest -c \| grep -A3 connected`; try `TD5_HDMI_PORT=HDMI-A-2 bash install.sh` |
 | `kmsdrm not available` | user must be in `video` and `render` groups — reboot after installing |
 | cable not found | `lsusb \| grep 0403`; confirm `ftdi_sio` is blacklisted; reboot |
 | values all `--` | wrong formula or PID — switch to the raw page and look at the raw column |

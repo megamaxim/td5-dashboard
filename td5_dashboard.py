@@ -25,7 +25,7 @@ from sensor_config import load_sensors
 from td5_comms import ConnectionState, TD5Comms, detect_devices
 
 # ---- screen -------------------------------------------------------------
-W, H = 800, 480
+W, H = 1024, 600
 FPS = 30
 
 RPM_MIN, RPM_MAX = 600, 4400
@@ -51,18 +51,20 @@ DEMO_C = (86, 86, 190)
 CYAN = (0, 198, 224)
 
 # ---- band geometry ------------------------------------------------------
-BX0, BX1 = 40, 768          # left and right ends of the band
-CORNER = 268                # x where the rise flattens out
-TOP_FLAT, BOT_FLAT = 84, 158
-TOP_START, BOT_START = 196, 250
-SKEW_MAX = 40               # lean of the left-hand segments
+BX0, BX1 = 44, 980          # left and right ends of the band
+CORNER = 344                # x where the rise flattens out
+TOP_FLAT, BOT_FLAT = 106, 202
+TOP_START, BOT_START = 258, 322
+SKEW_MAX = 52               # lean of the left-hand segments
 N_SEG = 20
 
 # ---- layout -------------------------------------------------------------
-LIGHT_CY, LIGHT_R = 34, 21
-BAND_LABEL_Y = 210          # RPM / speed overlay baseline
-CELL_Y0, CELL_H = 262, 78
-STATUS_Y = 420
+LIGHT_CY, LIGHT_R = 48, 26
+LIGHT_XS = [130, 218, 306, 424, 512, 600, 718, 806, 894]
+BAND_LABEL_Y = 274          # RPM / speed overlay baseline
+CELL_Y0, CELL_H = 332, 98
+CELL_COLS = 4
+STATUS_Y = 532
 
 
 def smoothstep(v):
@@ -204,17 +206,17 @@ class Dashboard:
                     continue
             return pygame.font.Font(None, size)
 
-        self.f_huge = pick(62, True, mono)
-        self.f_big = pick(34, True, mono)
-        self.f_cell = pick(28, True, mono)
-        self.f_row = pick(15, True, mono)
-        self.f_lbl = pick(12, False, mono)
-        self.f_small = pick(12, False, prop)
-        self.f_btn = pick(13, True, prop)
-        self.f_mh = pick(22, True, prop)
-        self.f_mb = pick(17, True, prop)
-        self.f_splash = pick(40, True, prop)
-        self.f_sub = pick(16, False, prop)
+        self.f_huge = pick(78, True, mono)
+        self.f_big = pick(42, True, mono)
+        self.f_cell = pick(34, True, mono)
+        self.f_row = pick(18, True, mono)
+        self.f_lbl = pick(14, False, mono)
+        self.f_small = pick(15, False, prop)
+        self.f_btn = pick(16, True, prop)
+        self.f_mh = pick(27, True, prop)
+        self.f_mb = pick(21, True, prop)
+        self.f_splash = pick(50, True, prop)
+        self.f_sub = pick(20, False, prop)
 
     def _load_logo(self):
         self.logo = None
@@ -223,7 +225,7 @@ class Dashboard:
             try:
                 img = pygame.image.load(path).convert_alpha()
                 iw, ih = img.get_size()
-                scale = min(260.0 / iw, 230.0 / ih)
+                scale = min(330.0 / iw, 290.0 / ih)
                 self.logo = pygame.transform.smoothscale(
                     img, (int(iw * scale), int(ih * scale)))
             except Exception as exc:
@@ -385,17 +387,17 @@ class Dashboard:
             sc.blit(self.logo, rect)
         else:
             cx, cy = W // 2, H // 2 - 28
-            pygame.draw.circle(sc, (16, 20, 34), (cx, cy), 112)
-            pygame.draw.circle(sc, (40, 120, 240), (cx, cy), 112, 4)
+            pygame.draw.circle(sc, (16, 20, 34), (cx, cy), 142)
+            pygame.draw.circle(sc, (40, 120, 240), (cx, cy), 142, 5)
             t1 = self.f_splash.render("WYATT", True, WHITE)
             sc.blit(t1, (cx - t1.get_width() // 2, cy - 30))
             t2 = self.f_sub.render("DS SOLUTIONS", True, (40, 120, 240))
             sc.blit(t2, (cx - t2.get_width() // 2, cy + 18))
 
-        bar_w, bar_x, bar_y = 380, (W - 380) // 2, H - 52
-        pygame.draw.rect(sc, DARK, (bar_x, bar_y, bar_w, 5), border_radius=3)
+        bar_w, bar_x, bar_y = 480, (W - 480) // 2, H - 62
+        pygame.draw.rect(sc, DARK, (bar_x, bar_y, bar_w, 6), border_radius=3)
         pygame.draw.rect(sc, (40, 120, 240),
-                         (bar_x, bar_y, max(5, int(bar_w * progress)), 5),
+                         (bar_x, bar_y, max(6, int(bar_w * progress)), 6),
                          border_radius=3)
         lbl = self.f_small.render("TD5 Dashboard  v4.0", True, DIM)
         sc.blit(lbl, (W // 2 - lbl.get_width() // 2, bar_y + 14))
@@ -428,9 +430,7 @@ class Dashboard:
     def _draw_lights(self, sc, frac, redline, flash_on):
         groups = [G_LIT, G_LIT, G_LIT, Y_LIT, Y_LIT, Y_LIT, R_LIT, R_LIT, R_LIT]
         dims = [G_DIM, G_DIM, G_DIM, Y_DIM, Y_DIM, Y_DIM, R_DIM, R_DIM, R_DIM]
-        xs = [68, 148, 228, 328, 408, 488, 588, 668, 748]
-
-        for i, cx in enumerate(xs):
+        for i, cx in enumerate(LIGHT_XS):
             lit_col, dim_col = groups[i], dims[i]
             if redline:
                 on = flash_on
@@ -484,17 +484,17 @@ class Dashboard:
             rpm_col = G_LIT
 
         surf = self.f_huge.render(str(rpm), True, rpm_col)
-        sc.blit(surf, (300, BAND_LABEL_Y - 44))
+        sc.blit(surf, (382, BAND_LABEL_Y - 56))
         lbl = self.f_lbl.render("RPM", True, DIM)
-        sc.blit(lbl, (300 + surf.get_width() + 8, BAND_LABEL_Y - 18))
+        sc.blit(lbl, (382 + surf.get_width() + 10, BAND_LABEL_Y - 24))
 
         surf2 = self.f_huge.render(str(spd), True, WHITE)
-        sc.blit(surf2, (560, BAND_LABEL_Y - 44))
+        sc.blit(surf2, (716, BAND_LABEL_Y - 56))
         lbl2 = self.f_lbl.render("km/h", True, DIM)
-        sc.blit(lbl2, (560 + surf2.get_width() + 8, BAND_LABEL_Y - 18))
+        sc.blit(lbl2, (716 + surf2.get_width() + 10, BAND_LABEL_Y - 24))
 
-        pygame.draw.line(sc, LINE, (296, BAND_LABEL_Y + 8),
-                         (W - 32, BAND_LABEL_Y + 8), 1)
+        pygame.draw.line(sc, LINE, (378, BAND_LABEL_Y + 10),
+                         (W - 40, BAND_LABEL_Y + 10), 1)
 
     def _draw_cells(self, sc, data):
         econ_unit = data.get("fuel_econ_unit", "MPG")
@@ -508,37 +508,37 @@ class Dashboard:
             ("FUEL ECON", fmt(data.get("fuel_econ"), "{:.1f}"), econ_unit),
             ("AIR TEMP", fmt(data.get("air_temp"), "{:.0f}"), "C"),
         ]
-        cw = W // 4
+        cw = W // CELL_COLS
         for i, (label, value, unit) in enumerate(cells):
-            cx = (i % 4) * cw
-            cy = CELL_Y0 + (i // 4) * (CELL_H + 2)
-            pygame.draw.rect(sc, CELL, (cx + 1, cy, cw - 2, CELL_H))
-            pygame.draw.rect(sc, LINE, (cx + 1, cy, cw - 2, CELL_H), 1)
+            cx = (i % CELL_COLS) * cw
+            cy = CELL_Y0 + (i // CELL_COLS) * (CELL_H + 3)
+            pygame.draw.rect(sc, CELL, (cx + 2, cy, cw - 4, CELL_H))
+            pygame.draw.rect(sc, LINE, (cx + 2, cy, cw - 4, CELL_H), 1)
 
             lab = self.f_lbl.render(label, True, DIM)
-            sc.blit(lab, (cx + 9, cy + 8))
+            sc.blit(lab, (cx + 12, cy + 10))
 
             val = self.f_cell.render(value, True, WHITE)
             uni = self.f_lbl.render(unit, True, DIM) if unit else None
-            uw = uni.get_width() + 5 if uni else 0
-            vx = cx + cw - 10 - uw - val.get_width()
-            vy = cy + CELL_H - val.get_height() - 9
+            uw = uni.get_width() + 7 if uni else 0
+            vx = cx + cw - 14 - uw - val.get_width()
+            vy = cy + CELL_H - val.get_height() - 12
             sc.blit(val, (vx, vy))
             if uni:
-                sc.blit(uni, (cx + cw - 10 - uni.get_width(),
-                              cy + CELL_H - uni.get_height() - 11))
+                sc.blit(uni, (cx + cw - 14 - uni.get_width(),
+                              cy + CELL_H - uni.get_height() - 14))
 
     # ---- raw page -------------------------------------------------------
     def _draw_raw_page(self, sc, data):
-        head_h = 26
+        head_h = 30
         pygame.draw.rect(sc, PANEL, (0, 0, W, head_h))
         pygame.draw.line(sc, LINE, (0, head_h), (W, head_h), 1)
-        cols = [(8, "SENSOR"), (150, "PID"), (200, "FORMULA"),
-                (420, "VALUE"), (560, "RAW"), (690, "UNIT")]
+        cols = [(12, "SENSOR"), (196, "PID"), (262, "FORMULA"),
+                (546, "VALUE"), (722, "RAW"), (886, "UNIT")]
         for x, title in cols:
-            sc.blit(self.f_lbl.render(title, True, DIM), (x, 7))
+            sc.blit(self.f_lbl.render(title, True, DIM), (x, 8))
 
-        row_h = 29
+        row_h = 35
         top = head_h + 2
         area = STATUS_Y - top
         visible = area // row_h
@@ -559,14 +559,15 @@ class Dashboard:
             raw = data.get(name + "_raw")
             vcol = WHITE if value is not None else DIM
 
-            sc.blit(self.f_row.render(name[:18], True, (150, 158, 190)), (8, y + 7))
-            sc.blit(self.f_row.render("0x%02X" % sd.pid, True, DIM), (150, y + 7))
-            sc.blit(self.f_row.render(sd.formula_text[:26], True, (90, 96, 130)),
-                    (200, y + 7))
-            sc.blit(self.f_row.render(fmt(value, "{:.3f}"), True, vcol), (420, y + 7))
+            ty = y + 9
+            sc.blit(self.f_row.render(name[:22], True, (150, 158, 190)), (12, ty))
+            sc.blit(self.f_row.render("0x%02X" % sd.pid, True, DIM), (196, ty))
+            sc.blit(self.f_row.render(sd.formula_text[:32], True, (90, 96, 130)),
+                    (262, ty))
+            sc.blit(self.f_row.render(fmt(value, "{:.3f}"), True, vcol), (546, ty))
             sc.blit(self.f_row.render("--" if raw is None else str(raw), True, CYAN),
-                    (560, y + 7))
-            sc.blit(self.f_row.render(sd.unit, True, DIM), (690, y + 7))
+                    (722, ty))
+            sc.blit(self.f_row.render(sd.unit, True, DIM), (886, ty))
 
         if total > visible:
             bar_h = max(20, int(area * visible / float(total)))
@@ -592,8 +593,8 @@ class Dashboard:
             message = "Connecting... %ds" % int(left)
 
         cy = STATUS_Y + (H - STATUS_Y) // 2
-        pygame.draw.circle(sc, colour, (18, cy), 6)
-        sc.blit(self.f_small.render(message, True, colour), (32, cy - 7))
+        pygame.draw.circle(sc, colour, (22, cy), 7)
+        sc.blit(self.f_small.render(message, True, colour), (40, cy - 9))
 
         if self.logger.active:
             usb_txt = "REC %s  %d rows" % (self.logger.filename[:22], self.logger.rows)
@@ -602,17 +603,17 @@ class Dashboard:
             usb_txt, usb_col = "USB mounted", WARN_C
         else:
             usb_txt, usb_col = "No USB", DIM
-        sc.blit(self.f_small.render(usb_txt, True, usb_col), (250, cy - 7))
+        sc.blit(self.f_small.render(usb_txt, True, usb_col), (330, cy - 9))
 
         buttons = [
             ("PAGE", (0, 46, 92), (0, 110, 190), "page"),
             ("CONNECT", (0, 40, 104), (0, 96, 190), "conn"),
             ("POWER", (84, 0, 14), (190, 28, 40), "pwr"),
         ]
-        bw, gap = 104, 6
-        x = W - (bw * 3 + gap * 2) - 8
+        bw, gap = 132, 8
+        x = W - (bw * 3 + gap * 2) - 12
         for label, fill, edge, key in buttons:
-            rect = pygame.Rect(x, cy - 15, bw, 30)
+            rect = pygame.Rect(x, cy - 19, bw, 38)
             pygame.draw.rect(sc, fill, rect, border_radius=4)
             pygame.draw.rect(sc, edge, rect, 1, border_radius=4)
             text = self.f_btn.render(label, True, WHITE)

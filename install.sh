@@ -33,7 +33,7 @@ sudo apt-get install -y --no-install-recommends \
     libusb-1.0-0 \
     fonts-dejavu-core \
     exfat-fuse udisks2 \
-    git
+    git libdrm-tests
 
 # ---- 2. python environment ---------------------------------------------
 echo
@@ -69,28 +69,52 @@ echo "[4/7] adding $APP_USER to hardware groups"
 sudo usermod -aG dialout,video,render,input,plugdev "$APP_USER"
 
 # ---- 5. display ---------------------------------------------------------
+# Elecrow 7 inch HDMI panel, 1024x600.
+#
+# IMPORTANT: on the Pi 5 the old hdmi_group / hdmi_mode / hdmi_cvt lines in
+# config.txt do nothing. The firmware no longer sets the video mode; the
+# kernel KMS driver does, and it is told what to do by a video= argument on
+# the kernel command line. That is why this forces the mode in cmdline.txt.
 echo
-echo "[5/7] checking display configuration"
+echo "[5/7] configuring the 1024x600 HDMI panel"
+
 CONFIG=/boot/firmware/config.txt
+CMDLINE=/boot/firmware/cmdline.txt
+HDMI_PORT="${TD5_HDMI_PORT:-HDMI-A-1}"      # HDMI-A-1 is the port nearest USB-C
+VIDEO_ARG="video=${HDMI_PORT}:1024x600M@60D"
+
 if [ -f "$CONFIG" ]; then
-  # Pi 5 only supports full KMS. Never switch this to fkms.
   if ! grep -q "^dtoverlay=vc4-kms-v3d" "$CONFIG"; then
     echo "dtoverlay=vc4-kms-v3d" | sudo tee -a "$CONFIG" >/dev/null
-    echo "  enabled vc4-kms-v3d"
+    echo "      enabled vc4-kms-v3d"
   else
-    echo "  vc4-kms-v3d already enabled"
+    echo "      vc4-kms-v3d already enabled"
   fi
   if ! grep -q "^# TD5_DASHBOARD" "$CONFIG"; then
     sudo tee -a "$CONFIG" >/dev/null <<'EOF'
 
 # TD5_DASHBOARD
-display_auto_detect=1
 disable_splash=1
 EOF
-    echo "  display settings added"
   fi
 else
-  echo "  WARNING: $CONFIG not found, skipping"
+  echo "      WARNING: $CONFIG not found, skipping"
+fi
+
+if [ -f "$CMDLINE" ]; then
+  sudo cp "$CMDLINE" "${CMDLINE}.td5-backup"
+  if grep -q "video=${HDMI_PORT}:" "$CMDLINE"; then
+    # replace whatever mode is already forced on this port
+    sudo sed -i "s#video=${HDMI_PORT}:[^ ]*#${VIDEO_ARG}#" "$CMDLINE"
+    echo "      updated existing video= to ${VIDEO_ARG}"
+  else
+    # cmdline.txt must stay on ONE line, so append to the end of it
+    sudo sed -i "1s#\$# ${VIDEO_ARG}#" "$CMDLINE"
+    echo "      added ${VIDEO_ARG}"
+  fi
+  echo "      backup saved as ${CMDLINE}.td5-backup"
+else
+  echo "      WARNING: $CMDLINE not found, skipping"
 fi
 
 # ---- 6. shutdown permission --------------------------------------------
@@ -146,6 +170,11 @@ cat <<EOF
      cd $APP_DIR
      source venv/bin/activate
      SDL_VIDEODRIVER=kmsdrm python td5_dashboard.py
+
+ If the panel shows nothing or the wrong size:
+     modetest -c 2>/dev/null | grep -A3 connected   # list real modes
+     # try the other port:
+     #   TD5_HDMI_PORT=HDMI-A-2 bash install.sh
 
  Useful commands:
      sudo systemctl status $SERVICE
