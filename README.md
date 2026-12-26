@@ -214,6 +214,7 @@ findmnt /media/td5usb
 | black screen | `journalctl -u td5-dashboard -f`; confirm `/dev/dri/card*` exists |
 | `EGL not initialized` | Mesa drivers missing: `sudo apt install libgl1-mesa-dri libegl1 libgles2 libgbm1` |
 | console login showing over the dashboard | `sudo systemctl disable --now getty@tty1` |
+| runs with no error but screen stays blank | SDL opened the render-only DRM card. The dashboard auto-detects the right one; to force it, `SDL_KMSDRM_DEVICE_INDEX=1`. Check which card has the output with `modetest -M vc4 -c \| grep connected` |
 | wrong resolution or no picture | `modetest -c \| grep -A3 connected`; try `TD5_HDMI_PORT=HDMI-A-2 bash install.sh` |
 | `kmsdrm not available` | user must be in `video` and `render` groups — reboot after installing |
 | cable not found | `lsusb \| grep 0403`; confirm `ftdi_sio` is blacklisted; reboot |

@@ -196,9 +196,41 @@ class Dashboard:
             self._start_comms(0 if _demo_requested() else self.CONNECT_TIMEOUT)
         self.clock = pygame.time.Clock()
 
+    @staticmethod
+    def _find_display_card():
+        """
+        Return the DRM card number that actually has a connected output.
+
+        A Pi 5 exposes two cards: vc4 drives the HDMI connectors and v3d is
+        a render-only node with none. Which gets card0 and which gets card1
+        is not fixed, and SDL simply opens the first it finds - so if it
+        picks the render node the dashboard draws into nothing and the
+        screen stays blank with no error at all.
+        """
+        import glob
+        import re
+        for status_path in sorted(glob.glob("/sys/class/drm/card*-*/status")):
+            try:
+                with open(status_path) as fh:
+                    if fh.read().strip() != "connected":
+                        continue
+            except OSError:
+                continue
+            match = re.search(r"/card(\d+)-", status_path)
+            if match:
+                return int(match.group(1))
+        return None
+
     def _init_display(self):
         if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
+            if "SDL_KMSDRM_DEVICE_INDEX" not in os.environ:
+                card = self._find_display_card()
+                if card is not None:
+                    os.environ["SDL_KMSDRM_DEVICE_INDEX"] = str(card)
+                    print("[dash] using DRM card%d (has a connected output)" % card)
+                else:
+                    print("[dash] WARNING: no connected DRM output found")
         pygame.init()
         try:
             self.screen = pygame.display.set_mode((W, H), pygame.NOFRAME)
