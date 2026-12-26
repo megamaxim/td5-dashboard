@@ -160,6 +160,7 @@ class Dashboard:
         """
         self.preview = preview
         self.fb = None
+        self.touch = None
         self._init_display()
         self._init_fonts()
         self._load_logo()
@@ -287,6 +288,14 @@ class Dashboard:
             self.screen = self.fb.surface
             pygame.mouse.set_visible(False)
             print("[dash] drawing straight to the framebuffer")
+            # The dummy video driver delivers no input at all, so read the
+            # touchscreen ourselves and post pygame mouse events.
+            try:
+                import touch_input
+                self.touch = touch_input.TouchReader(W, H)
+            except Exception as exc:
+                print("[dash] touch input unavailable: %s" % exc)
+                self.touch = None
             return True
         except Exception as exc:
             print("[dash] framebuffer init failed: %s" % exc)
@@ -482,6 +491,10 @@ class Dashboard:
         if self.comms:
             self.comms.stop()
         self.logger.stop()
+        if self.touch:
+            self.touch.stop()
+        if self.fb:
+            self.fb.close()
         pygame.quit()
         sys.exit(0)
 
@@ -489,6 +502,10 @@ class Dashboard:
         if self.comms:
             self.comms.stop()
         self.logger.stop()
+        if self.touch:
+            self.touch.stop()
+        if self.fb:
+            self.fb.close()
         pygame.quit()
         subprocess.run(["sudo", "shutdown", "-h", "now"])
         sys.exit(0)

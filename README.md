@@ -140,6 +140,42 @@ framebuffer.
 
 ---
 
+## Touchscreen
+
+Because the dashboard draws to the framebuffer, SDL runs on its dummy video
+driver, which delivers no input events at all. `touch_input.py` therefore
+reads the touchscreen directly from `/dev/input` and posts ordinary pygame
+mouse events, so the rest of the code is unaware of the difference.
+
+Check it, and find the right orientation, with:
+
+```bash
+./venv/bin/python touch-test.py
+```
+
+Tap each corner. If the reported coordinates do not match where you pressed,
+set one or more of these and try again:
+
+| Variable | Fixes |
+|---|---|
+| `TD5_TOUCH_SWAP_XY=1` | axes transposed |
+| `TD5_TOUCH_INVERT_X=1` | mirrored left to right |
+| `TD5_TOUCH_INVERT_Y=1` | mirrored top to bottom |
+| `TD5_TOUCH_DEVICE=/dev/input/eventN` | wrong device picked |
+
+Once you know the combination, add it to the service:
+
+```bash
+sudo systemctl edit td5-dashboard
+```
+
+```ini
+[Service]
+Environment=TD5_TOUCH_SWAP_XY=1
+```
+
+---
+
 ## Bench testing without the car
 
 Skip the 60 second ECU wait and go straight to simulated data:
@@ -224,6 +260,8 @@ findmnt /media/td5usb
 | `update.sh` | pull latest code and restart |
 | `preview.py` | desktop simulator, no Pi needed |
 | `fb_output.py` | framebuffer output path |
+| `touch_input.py` | reads the touchscreen from /dev/input |
+| `touch-test.py` | touch checker and orientation helper |
 | `fix-display.sh` | reinstall just the service unit |
 | `csv_logger.py` | USB stick logging |
 | `install.sh` | one-shot installer |
@@ -244,7 +282,7 @@ findmnt /media/td5usb
 | cable not found | `lsusb \| grep 0403`; confirm `ftdi_sio` is blacklisted; reboot |
 | values all `--` | wrong formula or PID — switch to the raw page and look at the raw column |
 | no USB logging | `findmnt /media/td5usb`; if empty, `sudo udevadm control --reload-rules` then re-insert the stick |
-| touch does nothing | `ls /dev/input/event*`; user must be in the `input` group |
+| touch does nothing | run `./venv/bin/python touch-test.py`; user must be in the `input` group |
 
 The dashboard falls back to demo mode after 60 seconds without an ECU, so the
 screen is never blank while you work on the wiring.
