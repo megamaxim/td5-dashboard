@@ -32,10 +32,10 @@ WorkingDirectory=$APP_DIR
 Environment=TD5_VIDEO=fb
 Environment=PYTHONUNBUFFERED=1
 
-# Stop the kernel console repainting over the dashboard.
-ExecStartPre=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" $v/name 2>/dev/null && echo 0 > $v/bind; done'
-ExecStopPost=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" $v/name 2>/dev/null && echo 1 > $v/bind; done'
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 20); do [ -e /dev/fb0 ] && exit 0; sleep 0.5; done; exit 0'
+# Wait for the framebuffer, then stop the kernel console repainting over us.
+ExecStartPre=/bin/sh -c 'for i in \$(seq 1 20); do [ -e /dev/fb0 ] && exit 0; sleep 0.5; done; exit 0'
+ExecStartPre=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" \$v/name 2>/dev/null && echo 0 > \$v/bind; done'
+ExecStopPost=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" \$v/name 2>/dev/null && echo 1 > \$v/bind; done'
 ExecStart=$APP_DIR/venv/bin/python $APP_DIR/td5_dashboard.py
 Restart=on-failure
 RestartSec=5
@@ -47,6 +47,24 @@ WantedBy=multi-user.target
 EOF
 
 sudo systemctl daemon-reload
+sudo systemctl enable ${SERVICE} >/dev/null 2>&1 || true
 sudo systemctl restart ${SERVICE}
-sleep 3
-systemctl status ${SERVICE} --no-pager --lines=12
+sleep 4
+
+echo
+echo "--- unit check ---"
+grep -E "^(User|Environment|ExecStart)=" /etc/systemd/system/${SERVICE}.service
+echo "enabled at boot: $(systemctl is-enabled ${SERVICE})"
+echo
+echo "--- what it reported ---"
+journalctl -u ${SERVICE} -n 12 --no-pager | sed 's/^/  /'
+echo
+
+if journalctl -u ${SERVICE} -n 20 --no-pager | grep -q "\[fb\]"; then
+    echo "OK: using the framebuffer, the panel should be live."
+elif journalctl -u ${SERVICE} -n 20 --no-pager | grep -q "KMSDRM"; then
+    echo "PROBLEM: still on KMSDRM, which draws nothing on this panel."
+    echo "         TD5_VIDEO=fb did not take effect."
+else
+    echo "Could not tell which video path was used - check the log above."
+fi

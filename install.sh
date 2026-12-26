@@ -170,10 +170,10 @@ WorkingDirectory=$APP_DIR
 Environment=TD5_VIDEO=fb
 Environment=PYTHONUNBUFFERED=1
 
-# Stop the kernel console repainting over the dashboard.
-ExecStartPre=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" $v/name 2>/dev/null && echo 0 > $v/bind; done'
-ExecStopPost=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" $v/name 2>/dev/null && echo 1 > $v/bind; done'
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 20); do [ -e /dev/fb0 ] && exit 0; sleep 0.5; done; exit 0'
+# Wait for the framebuffer, then stop the kernel console repainting over us.
+ExecStartPre=/bin/sh -c 'for i in \$(seq 1 20); do [ -e /dev/fb0 ] && exit 0; sleep 0.5; done; exit 0'
+ExecStartPre=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" \$v/name 2>/dev/null && echo 0 > \$v/bind; done'
+ExecStopPost=+/bin/sh -c 'for v in /sys/class/vtconsole/vtcon*; do grep -qi "frame buffer" \$v/name 2>/dev/null && echo 1 > \$v/bind; done'
 ExecStart=$APP_DIR/venv/bin/python $APP_DIR/td5_dashboard.py
 Restart=on-failure
 RestartSec=5
