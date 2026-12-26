@@ -158,6 +158,22 @@ losing power never costs more than the last row.
 
 Files land on the stick as `td5_log_YYYY-MM-DD_HH-MM-SS.csv`.
 
+### How the stick gets mounted
+
+Raspberry Pi OS Lite runs no desktop session, so `udisks2` is never triggered
+and removable media would otherwise never be mounted at all. The installer
+therefore adds a udev rule that mounts any USB partition directly with
+`systemd-mount`, at `/media/td5usb`, owned by your user so the dashboard can
+write without root. FAT32 is handled by the kernel's own vfat driver — no
+extra package needed.
+
+Check it is working:
+
+```bash
+lsblk -o NAME,FSTYPE,SIZE,MOUNTPOINT
+findmnt /media/td5usb
+```
+
 ---
 
 ## Files
@@ -186,7 +202,7 @@ Files land on the stick as `td5_log_YYYY-MM-DD_HH-MM-SS.csv`.
 | `kmsdrm not available` | user must be in `video` and `render` groups — reboot after installing |
 | cable not found | `lsusb \| grep 0403`; confirm `ftdi_sio` is blacklisted; reboot |
 | values all `--` | wrong formula or PID — switch to the raw page and look at the raw column |
-| no USB logging | stick must be FAT32 and auto-mounted; check `lsblk` and `/media` |
+| no USB logging | `findmnt /media/td5usb`; if empty, `sudo udevadm control --reload-rules` then re-insert the stick |
 | touch does nothing | `ls /dev/input/event*`; user must be in the `input` group |
 
 The dashboard falls back to demo mode after 60 seconds without an ECU, so the

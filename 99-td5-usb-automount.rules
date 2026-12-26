@@ -1,0 +1,28 @@
+# ============================================================
+#  Auto-mount a USB stick for TD5 CSV logging.
+#
+#  Raspberry Pi OS Lite has no desktop session, so udisks2 is
+#  never triggered and removable media is never mounted. This
+#  rule does the job directly with systemd-mount.
+#
+#  Any FAT/exFAT/ext partition on a USB device is mounted at
+#  /media/td5usb, owned by UID/GID 1000 (the first user) so the
+#  dashboard can write to it without root.
+#
+#  Installed to /etc/udev/rules.d/ by install.sh
+# ============================================================
+
+ACTION=="add", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  ENV{ID_FS_TYPE}=="vfat", \
+  RUN+="/usr/bin/systemd-mount --no-block --collect --options=uid=1000,gid=1000,umask=000,flush $devnode /media/td5usb"
+
+ACTION=="add", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  ENV{ID_FS_TYPE}=="exfat", \
+  RUN+="/usr/bin/systemd-mount --no-block --collect --options=uid=1000,gid=1000,umask=000 $devnode /media/td5usb"
+
+ACTION=="add", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  ENV{ID_FS_TYPE}=="ext4", \
+  RUN+="/usr/bin/systemd-mount --no-block --collect $devnode /media/td5usb"
+
+ACTION=="remove", KERNEL=="sd[a-z][0-9]", SUBSYSTEMS=="usb", SUBSYSTEM=="block", \
+  RUN+="/usr/bin/systemd-umount /media/td5usb"

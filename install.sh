@@ -32,7 +32,6 @@ sudo apt-get install -y --no-install-recommends \
     libsdl2-2.0-0 libsdl2-ttf-2.0-0 libsdl2-image-2.0-0 \
     libusb-1.0-0 \
     fonts-dejavu-core \
-    exfat-fuse udisks2 \
     git libdrm-tests
 
 # ---- 2. python environment ---------------------------------------------
@@ -60,6 +59,19 @@ sudo tee /etc/udev/rules.d/99-td5-ftdi.rules >/dev/null <<'EOF'
 SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ATTR{idProduct}=="6001", GROUP="dialout", MODE="0660"
 SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ATTR{idProduct}=="6014", GROUP="dialout", MODE="0660"
 EOF
+# ---- 3b. USB stick auto-mount ------------------------------------------
+# Lite has no desktop session, so nothing triggers udisks2 and a USB stick
+# would never be mounted. Mount it directly from udev instead.
+if [ -f "$APP_DIR/99-td5-usb-automount.rules" ]; then
+  UID_N="$(id -u "$APP_USER")"
+  GID_N="$(id -g "$APP_USER")"
+  sed -e "s/uid=1000/uid=${UID_N}/g" -e "s/gid=1000/gid=${GID_N}/g" \
+      "$APP_DIR/99-td5-usb-automount.rules" \
+      | sudo tee /etc/udev/rules.d/99-td5-usb-automount.rules >/dev/null
+  sudo mkdir -p /media/td5usb
+  echo "      USB auto-mount rule installed (mounts at /media/td5usb)"
+fi
+
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 

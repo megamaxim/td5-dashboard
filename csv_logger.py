@@ -17,11 +17,16 @@ from datetime import datetime
 
 LOG_INTERVAL = 0.5          # seconds between rows
 
+# /media/td5usb is where the installer's udev rule mounts a stick on
+# Raspberry Pi OS Lite. The rest cover desktop images and manual mounts.
+PREFERRED_MOUNT = "/media/td5usb"
 SEARCH_ROOTS = ["/media", "/mnt", "/run/media"]
 
 
 def find_usb_mount():
     """First removable mount point we can write to, else None."""
+    if os.path.ismount(PREFERRED_MOUNT) and os.access(PREFERRED_MOUNT, os.W_OK):
+        return PREFERRED_MOUNT
     for root in SEARCH_ROOTS:
         if not os.path.isdir(root):
             continue
