@@ -6,7 +6,7 @@ Switch between them with the SMOKE, DRIVER and TORQUE tabs.
 | Map | Looked up with | Shown as |
 |---|---|---|
 | Smoke limiter | air mass and rpm | grid; tap to switch between mg and lambda |
-| Driver wish | pedal and rpm | grid |
+| Driver wish | ECU driver demand and rpm | grid |
 | Torque limiter | rpm only | line, with the limit and the injected fuel as dots |
 
 The ECU injects the **lowest** of the three, or idle demand if that is higher. The tab
@@ -22,7 +22,7 @@ of the map in control lights up in its own colour, whichever one is on screen.
 5. After about 20 readings each map shows **Map matches ECU** or **Map does not
    match**. This compares what the map gives with what the ECU reports. Judge it at
    steady revs and pedal, because the inputs are read a moment apart. The driver map
-   is only checked with the pedal pressed.
+   shows **From ECU demand** instead; see below.
 
 The maps are only read when you press the button. The template last used is loaded on
 every start. After a remap, read again and save a new template; an old one is never
@@ -48,13 +48,29 @@ template from hex editor listings of `$ADDRESS $BYTE` lines instead:
 
     python3 engine_maps.py NAME smoke.txt driver.txt torque.txt
 
-While the map page is showing, what the map needs is read every cycle and the other
-sensors take turns in between. Speed, boost and MAF update only every couple of
-seconds until you change page, in recordings too.
+## Position in the driver map
 
-**Pedal** comes from PID 0x1B, bytes 7-8 (/100 %). That is from TD5Tester's notes and
-its log, not checked on other cars. If the driver map does not match while the other
-two do, suspect this first.
+The position is worked back from the driver demand the ECU reports (PID 0x1D) and rpm:
+it is the place in the map that gives that demand. It works for any pedal, whichever
+way its tracks run. It relies on two things:
+
+- The template must be the map in the ECU. The page only says **Map does not match** if
+  the ECU asks for more or less than the map can give at that rpm.
+- Where the map is flat, several positions give the same fuel, so a range is shown.
+
+The pedal's own tracks are logged as `pedal_1` to `pedal_3` and `pedal_supply` (PID 0x1B,
+bytes 3-10, taken as mV; not verified). `driver_pos` in a recording is the map position.
+
+## How fresh the values are
+
+The screen updates after every reply. RPM and fuelling are asked for most often and
+the rest take turns. On the map page nearly all turns go to rpm and fuelling, so
+speed, boost and MAF update only every couple of seconds there, in recordings too.
+
+The pause between requests starts at 50 ms and shortens to 30 ms while the ECU keeps
+answering. A missed reply puts it back to 50 ms, and it will not go as short again. If
+the link drops it stays at 50 ms. To switch this off, set `PID_GAP_MIN = 0.050` in
+`td5_comms.py`. A sensor that stops answering is blanked after three misses.
 
 ## Fuelling data: PID 0x1D
 

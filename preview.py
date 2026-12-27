@@ -148,7 +148,7 @@ def run_live(args):
             continue
 
         target = float(data["rpm"])
-        dash.smooth_rpm += (target - dash.smooth_rpm) * 0.25
+        dash.smooth_rpm += (target - dash.smooth_rpm) * D.RPM_FOLLOW
         dash._draw(data, dash._state)
 
     pygame.quit()
@@ -214,7 +214,7 @@ def run_gif(args):
     for i in range(n):
         t = (i / float(n)) * (2 * math.pi / 0.22)      # one full sweep
         data = simulated_engine(t)
-        dash.smooth_rpm += (float(data["rpm"]) - dash.smooth_rpm) * 0.25
+        dash.smooth_rpm += (float(data["rpm"]) - dash.smooth_rpm) * D.RPM_FOLLOW
         dash._draw(data, D.ConnectionState.CONNECTED)
         raw = pygame.image.tostring(dash.screen, "RGB")
         frames.append(Image.frombytes("RGB", (D.W, D.H), raw))

@@ -81,6 +81,22 @@ class Fuelling(unittest.TestCase):
         self.assertEqual((s.b0, s.b1), (13, 15))
 
 
+class Pedal(unittest.TestCase):
+    OLD = "[pedal]\npid=0x1B\nbytes=7,9\nformula=%s\n"
+
+    def test_tracks_are_volts(self):
+        # 0.90 V, 4.10 V, 4.00 V on a 5 V supply
+        resp = frame("0A 61 1B 03 84 10 04 0F A0 13 88 00")
+        got = {sd.name: sd.apply(resp)[0]
+               for sd in group_by_pid(sensors_with(""))[0x1B]}
+        self.assertEqual(got, {"pedal_1": 0.9, "pedal_2": 4.1,
+                               "pedal_3": 4.0, "pedal_supply": 5.0})
+
+    def test_old_percent_reading_is_dropped(self):
+        self.assertNotIn("pedal", sensors_with(self.OLD % "raw / 100.0"))
+        self.assertIn("pedal", sensors_with(self.OLD % "raw / 50.0"))
+
+
 class Maps(unittest.TestCase):
     def setUp(self):
         self.t = EngineMap([5000, 6000, 7000], [1000, 2000],
@@ -100,6 +116,18 @@ class Maps(unittest.TestCase):
         self.assertAlmostEqual(self.curve.lookup(1500), 3400)
         self.assertEqual(self.curve.lookup(5000), 4300)
         self.assertEqual(self.curve.weights(1000), {(0, 1): 1.0})
+
+    def test_position_from_fuel(self):
+        t = EngineMap([0, 10, 5000, 9000], [1000, 2000],
+                      [[-500, 0, 2000, 2000], [-500, 0, 1000, 4000]])
+        for x in (3, 700, 4999):
+            for rpm in (1000, 1300, 2000):
+                lo, hi = t.locate(t.lookup(x, rpm), rpm)
+                self.assertLessEqual(hi - lo, 1e-6)
+                self.assertAlmostEqual(lo, x, delta=6)
+        self.assertEqual(t.locate(2000, 900), (5000, 9000))     # flat
+        self.assertEqual(t.locate(9999, 2000), (9000, 9000))    # out of reach
+        self.assertEqual(t.locate(-900, 2000), (0, 0))
 
     def test_bytes_round_trip(self):
         for m in (self.t, self.curve):
@@ -200,31 +228,66 @@ class Polling(unittest.TestCase):
 
     def cycles(self, n):
         self.c._uart.asked = []
-        rows = []
-        for _ in range(n):
-            rows.append(self.c._poll_once())
-            self.c._cycle += 1
+        rows = [self.c._poll_once() for _ in range(n)]
         return rows, [p for _, p in self.c._uart.asked]
 
-    def test_map_on_screen_is_polled_first(self):
-        for kind, first in td5_comms.FOCUS_PIDS.items():
-            self.check_focus(kind, first)
+    def warm(self):
+        """The first round asks for everything once."""
+        _, asked = self.cycles(len(self.c.pid_groups))
+        self.assertEqual(sorted(asked), sorted(self.c.pid_groups))
 
-    def check_focus(self, kind, first):
-        self.c.focus = kind
-        self.c._poll_once()             # start-up reads of everything
-        self.c._cycle = 0
-        others = set(self.c.pid_groups) - first
-        rows, asked = self.cycles(2 * len(others))
-        for pid in first:
-            self.assertEqual(asked.count(pid), len(rows))
-        for pid in others:
-            self.assertEqual(asked.count(pid), 1)
-        self.assertTrue(all(r["smoke_limit"] is not None for r in rows))
+    def gaps(self, asked, pid):
+        at = [i for i, p in enumerate(asked) if p == pid]
+        return max(b - a for a, b in zip(at, at[1:]))
 
-    def test_other_pages_are_unchanged(self):
-        _, asked = self.cycles(5)
-        self.assertEqual((asked.count(0x0D), asked.count(0x1C)), (5, 5))
+    def test_every_reply_is_passed_on(self):
+        self.warm()
+        rows, asked = self.cycles(12)
+        self.assertEqual([r["pid"] for r in rows], asked)
+        self.assertTrue(all(r["inj_qty"] is not None for r in rows))
+
+    def test_nothing_waits_behind_a_burst(self):
+        for focus in (None, "smoke", "driver", "torque"):
+            self.c.focus = focus
+            self.c._reset()
+            self.warm()
+            _, asked = self.cycles(120)
+            self.assertEqual(set(asked), set(self.c.pid_groups))
+            order = td5_comms.MAP_ORDER if focus else td5_comms.ORDER
+            self.assertLessEqual(self.gaps(asked, 0x09), 3)
+            self.assertLessEqual(self.gaps(asked, 0x1D), len(order))
+
+    def test_a_silent_pid_is_blanked_and_the_rest_carry_on(self):
+        self.warm()
+        normal = self.c._uart.write_data
+        self.c._uart.write_data = \
+            lambda req: None if req[2] == 0x1C else normal(req)
+        rows, _ = self.cycles(40)
+        self.assertIsNone(rows[-1]["maf"] if rows[-1] else rows[-2]["maf"])
+        last = [r for r in rows if r][-1]
+        self.assertIsNone(last["boost_bar"])
+        self.assertIsNotNone(last["inj_qty"])
+        self.assertEqual(sum(1 for r in rows if not r), td5_comms.MISSES)
+        self.c._uart.write_data = normal
+        self.c._failed_at[0x1C] -= 60               # comes back by itself
+        rows, _ = self.cycles(8)
+        self.assertIsNotNone(rows[-1]["maf"])
+
+    def test_pause_shortens_and_backs_off(self):
+        c = self.c
+        c._answers.add(0x09)
+        for _ in range(400):
+            c._pace(0x09, True)
+        self.assertEqual(c._gap, td5_comms.PID_GAP_MIN)
+        for _ in range(6):
+            c._missed[0x09] = 0
+            c._pace(0x09, False)
+            self.assertEqual(c._gap, td5_comms.PID_GAP)
+            for _ in range(400):
+                c._pace(0x09, True)
+        self.assertEqual(c._gap, td5_comms.PID_GAP)
+        c._reset()                                   # learnt for the session
+        self.assertEqual(c._gap_floor, td5_comms.PID_GAP)
 
     def test_silence_is_noticed(self):
         self.cycles(3)
@@ -249,22 +312,22 @@ class StickyCable(FakeCable):
         super().write_data(req)
         more = self.extra.get(req[2], 0)
         if more:
-            body = self.buf[len(req):-1] + bytearray(more)
+            body = self.buf[len(req):-1]
+            body = body + bytearray(more) if more > 0 else body[:more]
             body[0] += more
             self.buf = self.buf[:len(req)] + body + bytearray([sum(body) % 256])
         self.buf = left + self.buf
 
 
 class OddReplies(unittest.TestCase):
-    def poll(self, cable, n=6):
+    def poll(self, cable, n=40):
         c = td5_comms.TD5Comms(lambda d: None, lambda s: None)
         c.pid_groups = group_by_pid(sensors_with(""))
         c._uart = cable
         rows = []
         for _ in range(n):
             rows.append(c._poll_once())
-            c._cycle += 1
-        return c, rows
+        return c, rows[len(c.pid_groups):]
 
     def test_a_longer_or_shorter_reply_does_not_break_the_rest(self):
         for extra in ({0x1B: 2}, {0x1B: -2}, {0x10: 4, 0x23: 2}):
@@ -275,7 +338,7 @@ class OddReplies(unittest.TestCase):
     def test_leftover_bytes_are_dropped(self):
         cable = StickyCable()
         cable.buf = bytearray(b"\x0c\x80\x55")
-        _, rows = self.poll(cable, 2)
+        _, rows = self.poll(cable, 20)
         self.assertTrue(all(r["rpm"] == 0x0899 for r in rows))
 
     def test_fault_says_what_happened(self):
@@ -365,12 +428,12 @@ class SensorEditor(unittest.TestCase):
             path = os.path.join(folder, "s.cfg")
             with open(path, "w") as fh:
                 fh.write("# mine\n[rpm]\npid = 0x09\nbytes = 3,5\nformula = raw\n")
-            self.assertEqual(save_formula("pedal", "raw / 50.0", path), (True, "saved"))
+            self.assertEqual(save_formula("pedal_1", "raw / 50.0", path), (True, "saved"))
             self.assertEqual(save_formula("rpm", "raw * 2", path), (True, "saved"))
             self.assertFalse(save_formula("nothing", "raw", path)[0])
             s = load_sensors(path, DEFAULT_PATH)
-            self.assertEqual((s["pedal"].formula_text, s["pedal"].b0, s["rpm"].formula_text),
-                             ("raw / 50.0", 7, "raw * 2"))
+            self.assertEqual((s["pedal_1"].formula_text, s["pedal_1"].b0, s["rpm"].formula_text),
+                             ("raw / 50.0", 3, "raw * 2"))
             with open(path) as fh:
                 self.assertIn("# mine", fh.read())
 

@@ -34,6 +34,7 @@ from td5_comms import ConnectionState, TD5Comms, detect_devices
 # ---- screen -------------------------------------------------------------
 W, H = 1024, 600
 FPS = 30
+RPM_FOLLOW = 0.6        # share of the gap the rpm band closes each frame
 
 RPM_MIN, RPM_MAX = 600, 4400
 FLASH_HZ = 5.0
@@ -220,7 +221,7 @@ class Dashboard:
         self.logger = _NullLogger() if preview else CSVLogger(
             self.sensor_names,
             extra_names=["boost_bar", "fuel_lph", "fuel_econ", "afr",
-                         "lambda", "limiter"],
+                         "lambda", "limiter", "driver_pos"],
         )
 
         self.r_rec = pygame.Rect(0, 0, 1, 1)
@@ -484,8 +485,12 @@ class Dashboard:
 
     def _on_data(self, data):
         with self._lock:
+            span = self._driver_span(data)
+            data["driver_pos"] = None if span is None \
+                else round((span[0] + span[1]) / 200.0, 1)
             self._data.update(data)
-            self._check_maps(data)
+            if data.get("pid") in (None, 0x1D):     # once per fuelling reading
+                self._check_maps(data)
         self.logger.update(data)
 
     def _on_maps(self, maps, message, busy):
@@ -564,6 +569,17 @@ class Dashboard:
         self.map_msg, self.map_busy = "Reading maps", True
         self.comms.request_maps()
 
+    def _driver_span(self, data):
+        """
+        Where the engine is along the driver map's pedal axis, (lowest,
+        highest) in /100 %. Worked back from the demand the ECU reports, as
+        pedals differ in how many tracks they have and which way those run.
+        """
+        demand, rpm = data.get("driver_demand_raw"), data.get("rpm_raw")
+        if None in (demand, rpm):
+            return None
+        return self.maps["driver"].locate(demand, rpm)
+
     def _check_maps(self, data):
         """Does each map give what the ECU reports?"""
         rpm = data.get("rpm_raw")
@@ -579,11 +595,13 @@ class Dashboard:
         if limit is not None:
             self.checks["torque"].update(
                 {"": self.maps["torque"].lookup(rpm)}, limit)
-        # off the pedal every map gives the same answer, so it proves nothing
-        pedal, demand = data.get("pedal_raw"), data.get("driver_demand_raw")
-        if demand is not None and pedal is not None and pedal > 300:
+        # The position comes from the demand, so all that can be tested here
+        # is whether this map is able to give it.
+        span = self._driver_span(data)
+        if span is not None:
             self.checks["driver"].update(
-                {"": self.maps["driver"].lookup(pedal, rpm)}, demand)
+                {"": self.maps["driver"].lookup(span[0], rpm)},
+                data["driver_demand_raw"])
 
     def _on_state(self, state):
         with self._lock:
@@ -601,7 +619,7 @@ class Dashboard:
                     state = self._state
 
                 target = float(data.get("rpm") or RPM_MIN)
-                self.smooth_rpm += (target - self.smooth_rpm) * 0.25
+                self.smooth_rpm += (target - self.smooth_rpm) * RPM_FOLLOW
 
                 if self.in_splash:
                     self._draw_splash()
@@ -1142,13 +1160,21 @@ class Dashboard:
             x = rpm
             self._draw_curve(sc, data, self.maps[kind], rpm)
         else:
-            x = data.get("pedal_raw" if kind == "driver" else
-                         "air_mass_%s_raw" % self.checks["smoke"].best)
+            if kind == "driver":
+                x = self._driver_span(data)
+            else:
+                x = data.get("air_mass_%s_raw" % self.checks["smoke"].best)
             self._draw_grid(sc, data, self.maps[kind], kind, x, rpm)
         self._draw_map_side(sc, data, kind, x, rpm)
 
     def _draw_grid(self, sc, data, table, kind, x, rpm):
-        using = table.weights(x, rpm) if None not in (x, rpm) else {}
+        using = {}
+        if None not in (x, rpm):
+            # the driver map gives a span: light everything it touches
+            lo, hi = x if kind == "driver" else (x, x)
+            for at in [lo, hi] + [a for a in table.x if lo < a < hi]:
+                for cell, share in table.weights(at, rpm).items():
+                    using[cell] = max(share, using.get(cell, 0.0))
         lit = LIMITER_INFO[kind.upper()][0] \
             if data.get("limiter") == kind.upper() else (120, 132, 190)
         lam = kind == "smoke" and self.show_lambda
@@ -1262,19 +1288,27 @@ class Dashboard:
         iq = data.get("inj_qty")
         reported = data.get({"smoke": "smoke_limit", "driver": "driver_demand",
                              "torque": "torque_limit"}[kind])
-        calc = None if None in (x, rpm) else table.lookup(x, rpm) / 100.0
+        if kind == "driver":        # the most this map can ask for here
+            calc = None if rpm is None else table.lookup(table.x[-1], rpm) / 100.0
+        else:
+            calc = None if None in (x, rpm) else table.lookup(x, rpm) / 100.0
         room = None if None in (iq, reported) else reported - iq
         rows = [("RPM", fmt(rpm, "{:d}"), "")]
         if kind == "smoke":
             rows.append(("AIR (%s)" % check.best.upper(),
                          fmt(None if x is None else x / 10.0, "{:.0f}"), "mg"))
+        elif kind == "driver":
+            ends = [None] if x is None else sorted({round(a / 100.0) for a in x})
+            rows.append(("MAP POSITION",
+                         "-".join(fmt(a, "{:.0f}") for a in ends), "%"))
         else:
-            rows.append(("PEDAL", fmt(data.get("pedal"), "{:.0f}"), "%"))
+            rows.append(("DRIVER ASKS",
+                         fmt(data.get("driver_demand"), "{:.1f}"), "mg"))
         rows += [
             ("INJECTED", fmt(iq, "{:.1f}"), "mg"),
             ("LAMBDA (MAF)", fmt(data.get("lambda"), "{:.2f}"), "")
             if kind == "smoke" else ("ROOM LEFT", fmt(room, "{:+.1f}"), "mg"),
-            ("THIS MAP GIVES", fmt(calc, "{:.1f}"), "mg"),
+            ("FULL PEDAL GIVES" if kind == "driver" else "THIS MAP GIVES", fmt(calc, "{:.1f}"), "mg"),
             ("ECU REPORTS", fmt(reported, "{:.1f}"), "mg"),
         ]
         hz = self.f_lbl.render(fmt(data.get("sample_hz"), "{:.1f}") + "/s",
@@ -1294,8 +1328,9 @@ class Dashboard:
         if table.source == "demo":
             note = ("Example map, not yours", WARN_C)
         elif ok is None:
-            note = ("Press pedal to check" if kind == "driver"
-                    else "Checking map...", DIM)
+            note = ("Checking map...", DIM)
+        elif ok and kind == "driver":
+            note = ("From ECU demand", DIM)
         else:
             note = ("Map matches ECU", OK_C) if ok else ("Map does not match", ERR_C)
         notes = [note]

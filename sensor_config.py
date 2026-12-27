@@ -115,6 +115,19 @@ def _fix_old_inj_qty(cfg):
               "(7,9 is air mass). Update sensors.cfg to silence this.")
 
 
+def _drop_old_pedal(cfg):
+    """
+    An earlier release showed bytes 7,9 of PID 0x1B as pedal %. With a
+    three-track pedal that is a voltage which falls as you press.
+    """
+    if cfg.has_section("pedal"):
+        sec = cfg["pedal"]
+        if (int(sec.get("pid", "0"), 16) == 0x1B
+                and sec.get("bytes", "").replace(" ", "") == "7,9"
+                and sec.get("formula", "").replace(" ", "") == "raw/100.0"):
+            cfg.remove_section("pedal")
+
+
 def load_sensors(path=CFG_PATH, template=DEFAULT_PATH):
     """
     Template first, then your sensors.cfg on top: your settings always win,
@@ -126,6 +139,7 @@ def load_sensors(path=CFG_PATH, template=DEFAULT_PATH):
     cfg.read([template, path])
     try:
         _fix_old_inj_qty(cfg)
+        _drop_old_pedal(cfg)
     except ValueError:
         pass
     out = {}

@@ -117,6 +117,26 @@ class EngineMap:
         return sum(self.z[r][c] * share
                    for (r, c), share in self.weights(x, rpm).items())
 
+    def locate(self, fuel, rpm):
+        """
+        The other way round: (lowest, highest) place on the x axis that gives
+        this fuel at this rpm. The two differ where the map is flat. Fuel the
+        map cannot give is held at the nearest it can.
+        """
+        r, w = self._place(self.y, rpm) if self.y else (0, 0.0)
+        low = self.z[r]
+        high = self.z[r + 1] if w else low
+        row = [int(round(a + (b - a) * w)) for a, b in zip(low, high)]
+        fuel = max(min(row), min(max(row), fuel))
+        found = []
+        for i in range(len(row) - 1):
+            a, b = row[i], row[i + 1]
+            if min(a, b) <= fuel <= max(a, b):
+                x, step = self.x[i], self.x[i + 1] - self.x[i]
+                found += [x, x + step] if a == b else \
+                    [x + step * (fuel - a) / float(b - a)]
+        return min(found), max(found)
+
     def cell_lambda(self, r, c):
         """Smoke map only: lambda at this cell, from the air axis."""
         return (self.x[c] / 10.0) / (STOICH_AFR * self.z[r][c] / 100.0)

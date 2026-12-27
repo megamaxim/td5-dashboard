@@ -42,10 +42,12 @@ class ConnectionState(Enum):
 Pid = namedtuple("Pid", ["request", "response_len"])
 
 # ---- timing -------------------------------------------------------------
-PID_GAP = 0.050          # 50 ms between requests (spec minimum ~29 ms)
+PID_GAP = 0.050          # pause before each request, to start with
+PID_GAP_MIN = 0.030      # shortened towards this while the ECU keeps up
 READ_TIMEOUT = 0.250     # give up on a reply after this; a normal one takes 50 ms
 LINK_LOST = 4.0          # reconnect after this long with no good reply
-SLOW_EVERY = 5           # slow PIDs polled every Nth fast cycle
+MISSES = 3               # blank a value after this many failed reads
+RETRY_SILENT = 3.0       # then ask for it only this often
 MAX_ATTEMPTS = 5
 RETRY_GAP = 3.0          # spec says >= 2.6 s between init attempts
 
@@ -64,11 +66,12 @@ PID_LEN = {0x09: 6, 0x0D: 5, 0x10: 8, 0x1A: 20, 0x1B: 12, 0x1C: 12, 0x1D: 22,
            0x23: 8}
 DEFAULT_LEN = 8
 
-# PIDs polled every cycle; everything else every SLOW_EVERY cycles
-FAST_PIDS = {0x09, 0x0D, 0x1C, 0x1D}
-# While a map is showing: only what moves its live cell
-FOCUS_PIDS = {"smoke": {0x09, 0x1D}, "torque": {0x09, 0x1D},
-              "driver": {0x09, 0x1B, 0x1D}}
+# What to ask for, in order, round and round. SLOW is the next of the rest in
+# turn, so nothing ever waits behind a burst of them.
+SLOW = None
+ORDER = [0x09, 0x1D, 0x1C, 0x09, 0x0D, SLOW]
+# While a map is showing: mostly the two that move its live cell
+MAP_ORDER = [0x09, 0x1D, 0x09, 0x1D, SLOW]
 
 # ---- reading the maps (service 0x23, read only) -------------------------
 MEM_CHUNK = 60             # bytes per read; short replies carry up to 62
@@ -118,10 +121,12 @@ def simulated_fuelling(rpm, pedal_raw, map_bar, air_c, maps=None):
             "smoke_limit": smoke, "idle_demand": idle,
             "inj_qty": max(min(driver, torque, smoke), idle),
             "air_mass_maf": air_map * 9, "air_mass_map": air_map * 10,
-            "pedal": pedal_raw}
+            # three tracks and their supply, in mV; 2 and 3 fall as 1 rises
+            "pedal_1": 300 + pedal_raw * 0.44, "pedal_2": 4700 - pedal_raw * 0.44,
+            "pedal_3": 4600 - pedal_raw * 0.44, "pedal_supply": 5000}
     out = {}
     for name, raw in raws.items():
-        scale = 10.0 if name.startswith("air") else 100.0
+        scale = {"air": 10.0, "ped": 1000.0}.get(name[:3], 100.0)
         out[name + "_raw"] = int(round(raw))
         out[name] = out[name + "_raw"] / scale
     return out
@@ -162,21 +167,31 @@ class TD5Comms:
         self._timeout = connect_timeout
         self._stop = threading.Event()
         self._uart = Ftdi() if FTDI_AVAILABLE else None
-        self._cycle = 0
-        self._slow_cache = {}
+        self._gap_floor = PID_GAP_MIN
+        self._last_rx = 0.0
         self.focus = None           # map on screen, or None
         self.maps_cb = None         # called as maps_cb(maps, message, busy)
         self._maps_due = False      # set by request_maps()
         self.fault = ""             # what the last failed request got back
         self._refused = False
         self.sim_maps = None        # maps for demo mode to imitate
-        self._last_cb = None
-        self._hz = None
 
         self.sensors = load_sensors()
         self.pid_groups = group_by_pid(self.sensors)
         print("[comms] %d sensors across %d PIDs"
               % (len(self.sensors), len(self.pid_groups)))
+        self._reset()
+
+    def _reset(self):
+        """Forget every reading. For a new connection or new definitions."""
+        self._values = {}
+        self._missed = {}                       # failed reads in a row
+        self._failed_at = {}
+        self._answers = set()                   # PIDs that have ever replied
+        self._first = list(self.pid_groups)     # ask for each once at first
+        self._step = self._slow_step = 0
+        self._gap, self._good = PID_GAP, 0
+        self._last_fuel = self._hz = None
 
     # ---- lifecycle ------------------------------------------------------
     def stop(self):
@@ -197,7 +212,7 @@ class TD5Comms:
             sensors = load_sensors()
             self.sensors = sensors
             self.pid_groups = group_by_pid(sensors)
-            self._slow_cache = {}
+            self._values = {}
             print("[comms] sensor definitions reloaded")
             return True
         except Exception as exc:
@@ -231,6 +246,7 @@ class TD5Comms:
             remaining = max(0, deadline - time.monotonic())
             print("[comms] connecting, %.0fs left" % remaining)
 
+            self._reset()
             if not self._open():
                 self._sleep(5)
                 continue
@@ -240,8 +256,6 @@ class TD5Comms:
                 continue
 
             self._state_cb(ConnectionState.CONNECTED)
-            self._slow_cache = {}
-            self._cycle = 0
             self._poll_loop()
             self._state_cb(ConnectionState.DISCONNECTED)
             self._close()
@@ -305,16 +319,13 @@ class TD5Comms:
                 self._serve_maps()
             data = self._poll_once()
             if data:
-                self._stamp_rate(data)
                 self._data_cb(data)
                 heard = time.monotonic()
-                self._cycle += 1
-            else:
-                if time.monotonic() - heard > LINK_LOST:
-                    print("[comms] link lost, reconnecting. Last fault: %s"
-                          % (self.fault or "none"))
-                    return
-                self._sleep(0.1)
+            elif time.monotonic() - heard > LINK_LOST:
+                print("[comms] link lost, reconnecting. Last fault: %s"
+                      % (self.fault or "none"))
+                self._gap_floor = PID_GAP       # take no more chances
+                return
 
     # ---- maps -----------------------------------------------------------
     def _tell(self, maps, message, busy=False):
@@ -365,56 +376,82 @@ class TD5Comms:
             out += resp[at:-1]
         return bytes(out)
 
+    def _next_pid(self):
+        """Whose turn it is. One that never answers gets only a rare turn."""
+        if self._first:
+            return self._first.pop(0)
+        order = MAP_ORDER if self.focus else ORDER
+        rest = [p for p in self.pid_groups if p not in order]
+        for _ in range(2 * len(order)):
+            pid = order[self._step % len(order)]
+            self._step += 1
+            if pid is SLOW and rest:
+                pid = rest[self._slow_step % len(rest)]
+                self._slow_step += 1
+            if pid in self.pid_groups and (
+                    self._missed.get(pid, 0) < MISSES or
+                    time.monotonic() - self._failed_at[pid] > RETRY_SILENT):
+                return pid
+        return next(iter(self.pid_groups))
+
     def _poll_once(self):
-        out = {}
-        heard = False
-        slow_turn = (self._cycle % SLOW_EVERY == 0)
-        fast = FAST_PIDS
-        due = None
-        focus = FOCUS_PIDS.get(self.focus)
-        if focus:
-            # one of the others every second cycle, so nothing ever stalls
-            fast, slow_turn = focus, False
-            others = [p for p in self.pid_groups if p not in focus]
-            if others and self._cycle % 2 == 0:
-                due = others[self._cycle // 2 % len(others)]
+        """
+        Ask for one PID. Returns every value as it now stands, so the screen
+        moves with each reply, or {} if there was no good reply.
+        """
         try:
-            for pid_int, defs in self.pid_groups.items():
-                if pid_int not in fast and not slow_turn and pid_int != due:
-                    continue
-                resp = self._get(_request_for(pid_int))
-                if not resp:
-                    continue
-                heard = True
-                for sd in defs:
-                    val, raw = sd.apply(resp)
-                    out[sd.name] = val
-                    out[sd.name + "_raw"] = raw
-                    if pid_int not in fast:
-                        self._slow_cache[sd.name] = val
-                        self._slow_cache[sd.name + "_raw"] = raw
-
-            # Held readings alone are not an answer. Without this a pulled
-            # cable looks like live data for ever and never reconnects.
-            if not heard:
+            pid = self._next_pid()
+            resp = self._get(_request_for(pid))
+            self._pace(pid, resp is not None)
+            if resp is None:
+                self._missed[pid] = self._missed.get(pid, 0) + 1
+                self._failed_at[pid] = time.monotonic()
+                if self._missed[pid] == MISSES:
+                    # blank it: an old value must not look live
+                    for sd in self.pid_groups[pid]:
+                        self._values[sd.name] = None
+                        self._values[sd.name + "_raw"] = None
                 return {}
-
-            for k, v in self._slow_cache.items():
-                out.setdefault(k, v)
-
+            self._missed[pid] = 0
+            self._answers.add(pid)
+            for sd in self.pid_groups[pid]:
+                self._values[sd.name], self._values[sd.name + "_raw"] = \
+                    sd.apply(resp)
+            out = dict(self._values, pid=pid)
             self._derive(out)
+            self._stamp_rate(out)
+            return out
         except Exception as exc:
             print("[comms] poll error: %s" % exc)
-        return out
+            self._sleep(0.1)
+            return {}
+
+    def _pace(self, pid, ok):
+        """
+        Shorten the pause between requests while replies stay good. After a
+        failure go back to the full pause, and do not go as short again.
+        """
+        if ok:
+            self._good += 1
+            if self._good >= 20 and self._gap > self._gap_floor:
+                self._gap = max(self._gap_floor, self._gap - 0.004)
+                self._good = 0
+        elif pid in self._answers and self._missed[pid] < MISSES:
+            if self._gap < PID_GAP:
+                self._gap_floor = min(PID_GAP, self._gap_floor + 0.005)
+            self._gap, self._good = PID_GAP, 0
 
     def _stamp_rate(self, data):
-        """Smoothed readings per second, so the page shows it is live."""
-        now = time.monotonic()
-        if self._last_cb is not None and now > self._last_cb:
-            hz = 1.0 / (now - self._last_cb)
-            self._hz = hz if self._hz is None else self._hz + 0.2 * (hz - self._hz)
+        """Fuelling readings per second, so the page shows it is live."""
+        if data.get("pid") in (None, 0x1D):
+            now = time.monotonic()
+            if self._last_fuel is not None and now > self._last_fuel:
+                hz = 1.0 / (now - self._last_fuel)
+                self._hz = hz if self._hz is None else \
+                    self._hz + 0.2 * (hz - self._hz)
+            self._last_fuel = now
+        if self._hz is not None:
             data["sample_hz"] = round(self._hz, 1)
-        self._last_cb = now
 
     @staticmethod
     def _derive(out):
@@ -432,6 +469,7 @@ class TD5Comms:
         # Always present, so a value from an earlier reading never lingers
         for name in ("afr", "lambda", "fuel_lph", "fuel_econ", "fuel_econ_unit"):
             out[name] = None
+        out.setdefault("boost_bar", None)
         out["limiter"] = active_limiter(
             out.get("inj_qty_raw"), out.get("driver_demand_raw"),
             out.get("torque_limit_raw"), out.get("smoke_limit_raw"),
@@ -460,12 +498,13 @@ class TD5Comms:
         req = bytearray(pid.request)
         req[-1] = _checksum(req)
         if pid is not INIT_FRAME:
-            self._sleep(PID_GAP)
+            self._sleep(self._last_rx + self._gap - time.monotonic())
         # Anything still waiting belongs to an earlier request. Left there it
         # would shift this reply and every one after it, for good.
         self._uart.purge_rx_buffer()
         self._uart.write_data(req)
         raw = self._read_frame(len(req), pid.response_len)
+        self._last_rx = time.monotonic()
         resp = raw[len(req):]          # strip the ECU's echo of our request
         self._refused = len(resp) > 2 and resp[1] == 0x7F
         if len(resp) > 1 and resp[-1] == _checksum(resp) and resp[1] != 0x7F:
@@ -582,7 +621,8 @@ class TD5Comms:
 
     def _sleep(self, seconds):
         end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            if self._stop.is_set():
+        while not self._stop.is_set():
+            left = end - time.monotonic()
+            if left <= 0:
                 return
-            time.sleep(0.005)
+            time.sleep(min(0.005, left))
