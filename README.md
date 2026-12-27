@@ -227,6 +227,17 @@ keys are not lowercase words. **Rescan** looks again.
 This solves a chicken-and-egg problem: somewhere new, you need SSH to add a
 network but cannot SSH until the Pi is on one. The screen is the only way in.
 
+Networks joined from the panel are saved with autoconnect on and unlimited
+retries, so they come back by themselves on later boots. The panel shows how
+many are remembered.
+
+If a network is not being remembered:
+
+```bash
+bash wifi-doctor.sh          # report saved profiles and their settings
+bash wifi-doctor.sh --fix    # turn autoconnect on for every saved network
+```
+
 Changing networks needs root, so the installer adds a sudoers rule scoped to
 the `nmcli` binary alone. On an existing install, grant it with:
 
@@ -349,6 +360,7 @@ findmnt /media/td5usb
 | `network.py` | WiFi control through NetworkManager |
 | `add-wifi.sh` | add or manage WiFi networks over SSH |
 | `setup-network-ui.sh` | grant the dashboard permission to change WiFi |
+| `wifi-doctor.sh` | report and repair saved WiFi profiles |
 | `mount-usb.sh` | mount a stick by hand |
 | `fix-display.sh` | reinstall just the service unit |
 | `csv_logger.py` | USB stick logging |

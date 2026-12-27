@@ -225,6 +225,8 @@ class Dashboard:
         self.net_rects = []
         self.net_msg = ""
         self.net_busy = ""
+        self.net_saved = []
+        self.forget_rects = []
         self.wifi_target = None
 
         # formula editor
@@ -513,6 +515,10 @@ class Dashboard:
             return
 
         if self.modal is Modal.NETWORK:
+            for ssid, rect in self.forget_rects:
+                if rect.collidepoint(pos):
+                    self._network_forget(ssid)
+                    return
             for entry, rect in self.net_rects:
                 if rect.collidepoint(pos):
                     self._network_pick(entry)
@@ -640,6 +646,7 @@ class Dashboard:
             try:
                 self.net_status = network.status()
                 self.net_list = network.scan(rescan=rescan)
+                self.net_saved = network.saved_details()
             except Exception as exc:
                 self.net_msg = str(exc)[:80]
             finally:
@@ -647,9 +654,23 @@ class Dashboard:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _network_forget(self, ssid):
+        self.net_busy = "Forgetting %s ..." % ssid
+
+        def go():
+            ok, msg = network.forget(ssid)
+            self.net_busy = ""
+            self.net_msg = ("Forgot %s" % ssid) if ok else msg
+            self._refresh_network()
+
+        threading.Thread(target=go, daemon=True).start()
+
     def _network_pick(self, entry):
         """Tapping a network: join a saved one directly, else ask for a key."""
         if entry["active"]:
+            return
+        if entry.get("absent"):
+            self.net_msg = "%s is not in range" % entry["ssid"]
             return
         if entry["saved"]:
             ssid = entry["ssid"]
@@ -1210,6 +1231,7 @@ class Dashboard:
 
         # ---- networks in range ----
         self.net_rects = []
+        self.forget_rects = []
         list_top = my + 134
         row_h = 48
         visible = 5
@@ -1221,10 +1243,23 @@ class Dashboard:
             sc.blit(self.f_small.render("no networks found", True, DIM),
                     (mx + 24, list_top + 10))
         else:
-            for i, entry in enumerate(self.net_list[:visible]):
+            in_range = {e["ssid"] for e in self.net_list}
+            rows = list(self.net_list[:visible])
+            # saved networks that are not in range, so the stored list is
+            # visible and can be tidied up
+            for prof in self.net_saved:
+                if len(rows) >= visible:
+                    break
+                if prof["ssid"] not in in_range:
+                    rows.append({"ssid": prof["ssid"], "signal": -1,
+                                 "secure": True, "saved": True,
+                                 "active": False, "absent": True})
+
+            for i, entry in enumerate(rows):
                 ry = list_top + i * (row_h + 4)
                 rect = pygame.Rect(mx + 18, ry, mw - 36, row_h)
                 active = entry["active"]
+                absent = entry.get("absent", False)
                 pygame.draw.rect(sc, (10, 30, 20) if active else (20, 20, 34),
                                  rect, border_radius=6)
                 pygame.draw.rect(sc, OK_C if active else (56, 56, 84),
@@ -1232,32 +1267,53 @@ class Dashboard:
 
                 # signal strength as four bars
                 bx, by = rect.x + 14, rect.centery + 8
-                bars = max(1, min(4, entry["signal"] // 25 + 1))
+                bars = 0 if absent else max(1, min(4, entry["signal"] // 25 + 1))
                 for b in range(4):
                     h = 4 + b * 4
                     col = (WHITE if b < bars else (46, 46, 70))
                     pygame.draw.rect(sc, col, (bx + b * 6, by - h, 4, h))
 
                 name = entry["ssid"]
-                if len(name) > 28:
-                    name = name[:26] + ".."
-                sc.blit(self.f_mb.render(name, True, WHITE), (rect.x + 50, rect.y + 8))
+                if len(name) > 26:
+                    name = name[:24] + ".."
+                sc.blit(self.f_mb.render(name, True, DIM if absent else WHITE),
+                        (rect.x + 50, rect.y + 8))
 
                 tags = []
                 if entry["saved"]:
                     tags.append("saved")
-                if not entry["secure"]:
+                if absent:
+                    tags.append("not in range")
+                elif not entry["secure"]:
                     tags.append("open")
                 if active:
                     tags.append("connected")
                 if tags:
-                    sc.blit(self.f_small.render("  ".join(tags), True,
-                                                OK_C if active else DIM),
-                            (rect.right - 170, rect.y + 16))
+                    tag_s = self.f_small.render("  ".join(tags), True,
+                                                OK_C if active else DIM)
+                    sc.blit(tag_s, (rect.right - 64 - tag_s.get_width(),
+                                    rect.y + 16))
+
+                # a saved network gets an x to forget it
+                if entry["saved"] and not active:
+                    fx = pygame.Rect(rect.right - 46, rect.y + 8,
+                                     32, row_h - 16)
+                    pygame.draw.rect(sc, (46, 22, 26), fx, border_radius=5)
+                    pygame.draw.rect(sc, (120, 50, 60), fx, 1, border_radius=5)
+                    g = self.f_mb.render("x", True, (230, 150, 160))
+                    sc.blit(g, (fx.centerx - g.get_width() // 2,
+                                fx.centery - g.get_height() // 2))
+                    self.forget_rects.append((entry["ssid"], fx))
+
                 self.net_rects.append((entry, rect))
 
+        saved_n = sum(1 for e in self.net_list if e["saved"])
+        sc.blit(self.f_small.render(
+            "%d network%s remembered" % (saved_n, "" if saved_n == 1 else "s"),
+            True, DIM), (mx + 22, my + mh - 108))
+
         if self.net_msg:
-            col = OK_C if self.net_msg.lower().startswith("connected") else ERR_C
+            col = OK_C if "connect" in self.net_msg.lower() else ERR_C
             sc.blit(self.f_small.render(self.net_msg[:76], True, col),
                     (mx + 22, my + mh - 84))
 

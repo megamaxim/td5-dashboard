@@ -136,19 +136,112 @@ def connect_saved(ssid):
     return (rc == 0), (err or out or "connected")
 
 
-def connect_new(ssid, password):
-    """Join a network, saving it so it reconnects by itself later."""
-    args = ["device", "wifi", "connect", ssid]
-    if password:
-        args += ["password", password]
-    args += ["ifname", IFACE]
-    rc, out, err = _run(args, timeout=60, root=True)
+def profile_exists(ssid):
+    rc, out, _ = _run(["-t", "-f", "NAME", "connection", "show"])
+    return rc == 0 and ssid in out.splitlines()
+
+
+def connect_new(ssid, password, priority=None, hidden=False):
+    """
+    Join a network and keep it.
+
+    The profile is built explicitly instead of letting
+    'nmcli device wifi connect' create one as a side effect. That matters:
+    done the other way the saved profile depended on how the join went, so
+    a network could be joined and then not be there next time.
+
+    Everything that makes it persistent - autoconnect, unlimited retries,
+    priority - is written into the profile BEFORE it is activated, so the
+    network is remembered whether or not the first attempt succeeds.
+
+    A profile is only deleted if activation failed AND this call created
+    it. An already-saved network is never destroyed by a failed attempt,
+    which previously meant one mistyped character lost the whole entry.
+    """
+    existed = profile_exists(ssid)
+
+    if existed:
+        if password:
+            _run(["connection", "modify", ssid,
+                  "wifi-sec.key-mgmt", "wpa-psk",
+                  "wifi-sec.psk", password], root=True)
+    else:
+        args = ["connection", "add", "type", "wifi",
+                "con-name", ssid, "ifname", IFACE, "ssid", ssid,
+                "connection.autoconnect", "yes",
+                "connection.autoconnect-retries", "0"]
+        if hidden:
+            args += ["802-11-wireless.hidden", "yes"]
+        if password:
+            args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password]
+        rc, _, err = _run(args, timeout=30, root=True)
+        if rc != 0:
+            return False, (err or "could not save network").splitlines()[-1][:90]
+
+    if priority is None:
+        priority = _next_priority()
+    _run(["connection", "modify", ssid,
+          "connection.autoconnect", "yes",
+          "connection.autoconnect-retries", "0",
+          "connection.autoconnect-priority", str(priority)], root=True)
+
+    rc, out, err = _run(["connection", "up", ssid], timeout=60, root=True)
     if rc == 0:
-        return True, out or "connected"
-    # a stale profile with a wrong password blocks a retry, so clear it
-    if "Secrets were required" in err or "no secrets" in err.lower():
+        return True, "connected and saved"
+
+    detail = (err or out or "failed").splitlines()[-1][:90]
+    if "secrets" in detail.lower():
+        detail = "wrong password"
+
+    if not existed:
+        # clean up only the profile this call created
         _run(["connection", "delete", ssid], root=True)
-    return False, (err or "failed").splitlines()[-1][:90]
+    return False, detail
+
+
+def _next_priority():
+    """One above the highest priority already in use, capped sensibly."""
+    rc, out, _ = _run(["-t", "-f", "NAME,TYPE,AUTOCONNECT-PRIORITY",
+                       "connection", "show"])
+    highest = 0
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.rsplit(":", 2)
+            if len(parts) == 3 and ("wireless" in parts[1] or parts[1] == "wifi"):
+                try:
+                    highest = max(highest, int(parts[2]))
+                except ValueError:
+                    pass
+    return min(highest + 10, 999)
+
+
+def set_priority(ssid, priority):
+    rc, out, err = _run(["connection", "modify", ssid,
+                         "connection.autoconnect-priority", str(priority)],
+                        root=True)
+    return (rc == 0), (err or out)
+
+
+def saved_details():
+    """Saved wifi profiles with their priorities, most preferred first."""
+    rc, out, _ = _run(["-t", "-f", "NAME,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY",
+                       "connection", "show"])
+    if rc != 0:
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.rsplit(":", 3)
+        if len(parts) != 4:
+            continue
+        name, ctype, auto, prio = parts
+        if "wireless" not in ctype and ctype != "wifi":
+            continue
+        try:
+            prio = int(prio)
+        except ValueError:
+            prio = 0
+        rows.append({"ssid": name, "auto": auto == "yes", "priority": prio})
+    return sorted(rows, key=lambda r: -r["priority"])
 
 
 def forget(ssid):
