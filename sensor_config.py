@@ -64,9 +64,10 @@ def _compile(formula: str):
 
 class SensorDef:
     __slots__ = ("name", "pid", "b0", "b1", "fn", "unit", "label",
-                 "enabled", "formula_text")
+                 "enabled", "formula_text", "signed")
 
-    def __init__(self, name, pid, b0, b1, fn, unit, label, enabled, formula_text):
+    def __init__(self, name, pid, b0, b1, fn, unit, label, enabled, formula_text,
+                 signed=False):
         self.name = name
         self.pid = pid
         self.b0 = b0
@@ -76,14 +77,20 @@ class SensorDef:
         self.label = label
         self.enabled = enabled
         self.formula_text = formula_text
+        self.signed = signed
 
     def apply(self, resp):
         """Return (scaled_value, raw_int) from a PID response bytearray."""
         try:
             if self.b1 > self.b0:
                 raw = 0
+                if len(resp) < self.b1:
+                    return None, None
                 for b in resp[self.b0:self.b1]:
                     raw = (raw << 8) | b
+                bits = 8 * (self.b1 - self.b0)
+                if self.signed and raw >> (bits - 1):
+                    raw -= 1 << bits
             else:
                 raw = resp[self.b0]
         except (IndexError, TypeError):
@@ -91,10 +98,36 @@ class SensorDef:
         return self.fn(raw), raw
 
 
-def load_sensors(path=CFG_PATH):
-    ensure_config(path)
-    cfg = configparser.ConfigParser()
-    cfg.read(path)
+def _fix_old_inj_qty(cfg):
+    """
+    Releases before the PID 0x1D work read inj_qty from bytes 7,9. That
+    field is the MAP-based air mass, so injection quantity, AFR and fuel
+    economy were all wrong. Correct that exact setting in memory; any
+    other value is your own calibration and is left alone.
+    """
+    if not cfg.has_section("inj_qty"):
+        return
+    sec = cfg["inj_qty"]
+    if (int(sec.get("pid", "0"), 16) == 0x1D
+            and sec.get("bytes", "").replace(" ", "") == "7,9"):
+        sec["bytes"] = "9,11"
+        print("[sensor_config] inj_qty: using bytes 9,11 instead of 7,9 "
+              "(7,9 is air mass). Update sensors.cfg to silence this.")
+
+
+def load_sensors(path=CFG_PATH, template=DEFAULT_PATH):
+    """
+    Template first, then your sensors.cfg on top: your settings always win,
+    and sensors added by a new release appear without editing anything.
+    To hide one, copy its section across and set enabled = false.
+    """
+    ensure_config(path, template)
+    cfg = configparser.ConfigParser(interpolation=None)   # "%" is a unit
+    cfg.read([template, path])
+    try:
+        _fix_old_inj_qty(cfg)
+    except ValueError:
+        pass
     out = {}
     for sec in cfg.sections():
         try:
@@ -109,10 +142,32 @@ def load_sensors(path=CFG_PATH):
                 label=cfg.get(sec, "label", fallback=sec),
                 enabled=enabled,
                 formula_text=ftext,
+                signed=cfg.get(sec, "signed", fallback="false").strip().lower() == "true",
             )
         except Exception as exc:
             print("[sensor_config] skipping [%s]: %s" % (sec, exc))
     print("[sensor_config] loaded %d sensors" % len(out))
+    return out
+
+
+def _template_section(name, template=DEFAULT_PATH):
+    """The lines of one section of sensors.default.cfg."""
+    out = []
+    try:
+        with open(template) as fh:
+            for line in fh:
+                if line.strip().startswith("["):
+                    if out:
+                        break
+                    if line.strip() != "[%s]" % name:
+                        continue
+                elif not out or line.lstrip().startswith("#"):
+                    continue
+                out.append(line)
+    except OSError:
+        return []
+    while out and not out[-1].strip():
+        out.pop()
     return out
 
 
@@ -154,7 +209,13 @@ def save_formula(name, formula, path=CFG_PATH):
             break
 
     if not written:
-        return False, "no formula line found for [%s]" % name
+        # a sensor that so far only exists in sensors.default.cfg
+        extra = None if in_section else _template_section(name)
+        if not extra:
+            return False, "no formula line found for [%s]" % name
+        lines += ["\n"] + [("formula = %s\n" % formula)
+                           if l.strip().lower().startswith("formula") else l
+                           for l in extra]
 
     try:
         tmp = path + ".tmp"

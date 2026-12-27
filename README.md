@@ -69,16 +69,25 @@ bash update.sh
 That pulls the latest code, refreshes Python packages and restarts the service.
 **Your calibration is safe** — `sensors.cfg` is in `.gitignore`, so it is never
 tracked, overwritten or conflicted. If a new release adds sensors to
-`sensors.default.cfg` that your file lacks, `update.sh` lists them so you can
-copy them across by hand.
+`sensors.default.cfg` that your file lacks, they are used automatically and
+`update.sh` lists them. Your own settings always win. To hide a new sensor, copy
+its section into `sensors.cfg` and set `enabled = false`.
+
+**If you installed before the map page existed:** `inj_qty` was reading the wrong
+bytes. This is corrected at startup. See [docs/LIVE_MAPS.md](docs/LIVE_MAPS.md).
 
 ---
 
-## The two pages
+## The three pages
 
 **Gauge page** — RPM band across the top with nine shift lights, big RPM and
 speed figures, and eight data cells. At maximum RPM the band and lights flash,
 each keeping its own zone colour.
+
+**Map page** — the smoke limiter, driver wish and torque limiter maps with the live
+position lit up, and which one is setting the fuel. With the ignition on and the
+engine off, the maps are read from the ECU and you save them as a template. See
+[docs/LIVE_MAPS.md](docs/LIVE_MAPS.md).
 
 **Raw page** — every sensor listed with its PID, formula, scaled value and raw
 integer. This is the calibration screen.
@@ -102,7 +111,7 @@ python preview.py
 | space | pause / resume the engine simulation |
 | left / right | nudge RPM while paused |
 | r | jump to the rev limiter and watch it flash |
-| tab | switch gauge / raw page |
+| tab | cycle gauge / map / raw page |
 | s | save a PNG of the current frame |
 | esc or q | quit |
 
@@ -319,7 +328,8 @@ leave it off.
 ## CSV logging
 
 Every row carries the timestamp, elapsed seconds, each scaled value, each raw
-integer, and the derived boost / fuel flow / economy / AFR figures. One row
+integer, and the derived boost / fuel flow / economy / AFR / lambda / limiter
+figures. One row
 every 0.5 s. The file is flushed after each write, so pulling the stick or
 losing power never costs more than the last row.
 
@@ -364,6 +374,9 @@ findmnt /media/td5usb
 | `mount-usb.sh` | mount a stick by hand |
 | `fix-display.sh` | reinstall just the service unit |
 | `csv_logger.py` | USB stick logging |
+| `engine_maps.py` | the three fuel maps: templates and looking up |
+| `docs/LIVE_MAPS.md` | how the map page works, and the fuelling byte map |
+| `tests/` | checks that need no car: `python3 -m unittest discover tests` |
 | `install.sh` | one-shot installer |
 | `logo.png` | optional splash image |
 

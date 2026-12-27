@@ -14,12 +14,11 @@ Controls in live mode
     space        pause / resume the engine simulation
     left/right   nudge RPM down / up while paused
     r            jump to the rev limiter so you can watch it flash
-    tab          switch between the gauge and raw pages
+    tab          cycle the gauge, map and raw pages
     s            save a PNG of the current frame
     esc / q      quit
 
-Runs on Windows, macOS and Linux. Only pygame is needed; the ECU
-library is not imported in preview mode.
+Runs on Windows, macOS and Linux. Only pygame is needed; pyftdi is not.
 """
 
 import argparse
@@ -33,11 +32,12 @@ os.environ.pop("SDL_VIDEODRIVER", None)
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "preview_out")
 
 
-def simulated_engine(t, rpm_override=None):
+def simulated_engine(t, rpm_override=None, maps=None):
     """
     Plausible TD5 telemetry for a given time in seconds.
     Everything is derived from RPM so the numbers move together.
     """
+    from td5_comms import TD5Comms, simulated_fuelling
     if rpm_override is not None:
         rpm = float(rpm_override)
     else:
@@ -48,7 +48,6 @@ def simulated_engine(t, rpm_override=None):
 
     load = max(0.0, min(1.0, (rpm - 600) / 3800.0))
     speed = int(load * 120)
-    inj = 3.0 + load * 32.0
     maf_raw = int(rpm * 0.7 + load * 200)
     maf = maf_raw / 10.0
     atm = 1.013
@@ -57,17 +56,6 @@ def simulated_engine(t, rpm_override=None):
     airt = 18 + math.sin(t * 0.05) * 5
     fuelt = 32 + math.sin(t * 0.06) * 4
     batt = 13.9 - load * 0.5
-
-    lph = (inj * rpm * 5 * 60.0) / (2 * 1000.0 * 832.0)
-    if speed > 2:
-        econ = round((speed / 1.60934) / (lph / 4.54609), 1)
-        econ_unit = "MPG"
-    else:
-        econ = round(lph, 2)
-        econ_unit = "L/hr"
-
-    airmass = (maf_raw * 33333.0) / (rpm * 5) if rpm > 0 else 0
-    afr = round(min(200.0, max(5.0, (airmass / 10.0) / inj)), 1) if inj > 0 else None
 
     data = {
         "rpm": int(rpm), "speed": speed,
@@ -78,11 +66,6 @@ def simulated_engine(t, rpm_override=None):
         "map_pressure": round(atm + boost, 4),
         "atm_pressure": atm,
         "maf": round(maf, 1),
-        "inj_qty": round(inj, 2),
-        "boost_bar": round(boost, 3),
-        "fuel_lph": round(lph, 2),
-        "fuel_econ": econ, "fuel_econ_unit": econ_unit,
-        "afr": afr,
     }
     # raw columns, as the ECU would actually report them
     data.update({
@@ -94,8 +77,10 @@ def simulated_engine(t, rpm_override=None):
         "map_pressure_raw": int((atm + boost) * 10000),
         "atm_pressure_raw": int(atm * 10000),
         "maf_raw": maf_raw,
-        "inj_qty_raw": int(inj * 100),
     })
+    # fuelling and every derived figure come from the same code the Pi runs
+    data.update(simulated_fuelling(rpm, 4000 + 6000 * load, atm + boost, airt, maps))
+    TD5Comms._derive(data)
     return data
 
 
@@ -153,7 +138,7 @@ def run_live(args):
 
         if not paused:
             sim_t += dt
-        data = simulated_engine(sim_t, manual_rpm if paused else None)
+        data = simulated_engine(sim_t, manual_rpm if paused else None, dash.maps)
 
         if dash.in_splash:
             dash._draw_splash()
@@ -181,6 +166,9 @@ def run_shots(args):
         ("cruise", 2200, D.Page.GAUGE, D.Modal.NONE, D.ConnectionState.CONNECTED),
         ("power", 3600, D.Page.GAUGE, D.Modal.NONE, D.ConnectionState.CONNECTED),
         ("limiter", D.RPM_MAX, D.Page.GAUGE, D.Modal.NONE, D.ConnectionState.CONNECTED),
+        ("map_smoke", 2350, D.Page.MAPS, D.Modal.NONE, D.ConnectionState.CONNECTED),
+        ("map_driver", 2350, D.Page.MAPS, D.Modal.NONE, D.ConnectionState.CONNECTED),
+        ("map_torque", 2350, D.Page.MAPS, D.Modal.NONE, D.ConnectionState.CONNECTED),
         ("raw", 2200, D.Page.RAW, D.Modal.NONE, D.ConnectionState.DEMO),
         ("modal_power", 2200, D.Page.GAUGE, D.Modal.POWER, D.ConnectionState.CONNECTED),
         ("modal_connect", 2200, D.Page.GAUGE, D.Modal.CONNECT, D.ConnectionState.CONNECTED),
@@ -189,8 +177,10 @@ def run_shots(args):
     for name, rpm, page, modal, state in scenes:
         dash.page = page
         dash.modal = modal
+        if name.startswith("map_"):
+            dash.map_kind = name[4:]
         dash.smooth_rpm = float(rpm)
-        data = simulated_engine(0.0, rpm)
+        data = simulated_engine(0.0, rpm, dash.maps)
         dash._draw(data, state)
         path = os.path.join(OUT_DIR, "%s.png" % name)
         pygame.image.save(dash.screen, path)

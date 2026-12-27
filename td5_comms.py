@@ -20,6 +20,8 @@ from collections import namedtuple
 from enum import Enum, auto
 
 from sensor_config import load_sensors, group_by_pid
+from engine_maps import (ADDRESSES, KINDS, EngineMap, MapError, check_kind,
+                         demo_maps, load_active, map_size)
 
 try:
     from pyftdi.ftdi import Ftdi
@@ -57,15 +59,73 @@ REQ_SEED = Pid(bytearray([0x02, 0x27, 0x01, 0x2A]), 6)
 KEY_RETURN = Pid(bytearray([0x04, 0x27, 0x02, 0x00, 0x00, 0x00]), 4)
 
 # ---- response lengths per PID ------------------------------------------
-PID_LEN = {0x09: 6, 0x0D: 5, 0x10: 8, 0x1A: 20, 0x1C: 12, 0x1D: 22, 0x23: 8}
+PID_LEN = {0x09: 6, 0x0D: 5, 0x10: 8, 0x1A: 20, 0x1B: 12, 0x1C: 12, 0x1D: 22,
+           0x23: 8}
 DEFAULT_LEN = 8
 
 # PIDs polled every cycle; everything else every SLOW_EVERY cycles
 FAST_PIDS = {0x09, 0x0D, 0x1C, 0x1D}
+# While a map is showing: only what moves its live cell
+FOCUS_PIDS = {"smoke": {0x09, 0x1D}, "torque": {0x09, 0x1D},
+              "driver": {0x09, 0x1B, 0x1D}}
+
+# ---- reading the maps (service 0x23, read only) -------------------------
+MEM_CHUNK = 60             # bytes per read; short replies carry up to 62
+MEM_TIMEOUT = 0.300        # a 60 byte reply takes about 65 ms on the wire
+MEM_LOW, MEM_HIGH = 0x110000, 0x13FFFF
+ENGINE_STOPPED = 100       # rpm below which the automatic read is allowed
 
 TD5_CYLINDERS = 5
 DIESEL_DENSITY = 832.0     # g/L
 UK_GALLON = 4.54609        # litres
+STOICH_AFR = 14.5          # diesel
+LIMIT_TOL = 5              # raw counts (0.05 mg) for "this limiter is active"
+
+
+def memory_request(address, length):
+    req = bytearray([0x05, 0x23, address >> 16 & 0xFF, address >> 8 & 0xFF,
+                     address & 0xFF, length, 0x00])
+    req[-1] = sum(req[:-1]) % 256
+    return Pid(req, length + 3)
+
+
+def active_limiter(iq, driver, torque, smoke, idle):
+    """
+    Name whichever input is setting the injection quantity.
+
+    Takes the raw 0x1D integers. The ECU injects the lowest of driver
+    demand, torque limit and smoke limit, or idle demand if that is higher.
+    """
+    if iq is None:
+        return None
+    if iq == 0:
+        return "CUT"
+    for name, value in (("SMOKE", smoke), ("TORQUE", torque),
+                        ("DRIVER", driver), ("IDLE", idle)):
+        if value is not None and abs(iq - value) <= LIMIT_TOL:
+            return name
+    return "OTHER"
+
+
+def simulated_fuelling(rpm, pedal_raw, map_bar, air_c, maps=None):
+    """Invented but self-consistent fuelling values for demo and preview."""
+    maps = dict(demo_maps(), **(maps or {}))
+    air_map = map_bar * 100.0 * 498 * 28980 / ((air_c + 273.2) * 8314)
+    driver = maps["driver"].lookup(pedal_raw, rpm)
+    torque = maps["torque"].lookup(rpm)
+    smoke = maps["smoke"].lookup(air_map * 10, rpm)
+    idle = 0.0 if rpm > 1000 else 900.0
+    raws = {"driver_demand": driver, "torque_limit": torque,
+            "smoke_limit": smoke, "idle_demand": idle,
+            "inj_qty": max(min(driver, torque, smoke), idle),
+            "air_mass_maf": air_map * 9, "air_mass_map": air_map * 10,
+            "pedal": pedal_raw}
+    out = {}
+    for name, raw in raws.items():
+        scale = 10.0 if name.startswith("air") else 100.0
+        out[name + "_raw"] = int(round(raw))
+        out[name] = out[name + "_raw"] / scale
+    return out
 
 
 def _checksum(data):
@@ -105,6 +165,13 @@ class TD5Comms:
         self._uart = Ftdi() if FTDI_AVAILABLE else None
         self._cycle = 0
         self._slow_cache = {}
+        self.focus = None           # map on screen, or None
+        self.maps_cb = None         # called as maps_cb(maps, message, busy)
+        self._maps_due = None       # None, "auto" or "asked"
+        self._refused = False
+        self.sim_maps = None        # maps for demo mode to imitate
+        self._last_cb = None
+        self._hz = None
 
         self.sensors = load_sensors()
         self.pid_groups = group_by_pid(self.sensors)
@@ -114,6 +181,10 @@ class TD5Comms:
     # ---- lifecycle ------------------------------------------------------
     def stop(self):
         self._stop.set()
+
+    def request_maps(self):
+        """Read the three maps again, whether or not the engine is running."""
+        self._maps_due = "asked"
 
     def reload_sensors(self):
         """
@@ -228,9 +299,13 @@ class TD5Comms:
     # ---- polling --------------------------------------------------------
     def _poll_loop(self):
         fails = 0
+        self._maps_due = "auto"     # once per connection, before live data
         while not self._stop.is_set():
+            if self._maps_due:
+                self._serve_maps()
             data = self._poll_once()
             if data:
+                self._stamp_rate(data)
                 self._data_cb(data)
                 fails = 0
                 self._cycle += 1
@@ -240,23 +315,91 @@ class TD5Comms:
                     print("[comms] too many failures - reconnecting")
                     return
 
+    # ---- maps -----------------------------------------------------------
+    def _tell(self, maps, message, busy=False):
+        print("[comms] maps: %s" % message)
+        if self.maps_cb:
+            self.maps_cb(maps, message, busy)
+
+    def _serve_maps(self):
+        """Read all three maps, or none: a part set is never handed over."""
+        asked, self._maps_due = self._maps_due == "asked", None
+        if not asked:
+            resp = self._get(_request_for(0x09))
+            if not resp or (resp[3] << 8 | resp[4]) >= ENGINE_STOPPED:
+                self._tell(None, "Engine running, so maps were not read")
+                return
+        maps = {}
+        kind = ""
+        try:
+            for i, kind in enumerate(KINDS):
+                self._tell(None, "Reading maps %d of %d" % (i + 1, len(KINDS)), True)
+                at = ADDRESSES[kind]
+                head = self._read_memory(at, 4)
+                data = head + self._read_memory(at + 4, map_size(head) - 4)
+                maps[kind] = check_kind(kind, EngineMap.from_bytes(data, at, "ECU"))
+        except MapError as exc:
+            self._tell(None, "Could not read %s map: %s" % (kind, exc))
+        except Exception as exc:
+            print("[comms] memory read: %s" % exc)
+            self._tell(None, "Could not read %s map: cable error" % kind)
+        else:
+            self._tell(maps, "Maps read from ECU")
+
+    def _read_memory(self, address, length):
+        """Read calibration memory. This never writes anything."""
+        if address < MEM_LOW or address + length - 1 > MEM_HIGH:
+            raise MapError("address out of range")
+        out = bytearray()
+        while len(out) < length:
+            n = min(MEM_CHUNK, length - len(out))
+            pid = memory_request(address + len(out), n)
+            for _ in range(3):
+                if self._stop.is_set():
+                    raise MapError("stopped")
+                resp = self._get(pid, MEM_TIMEOUT)
+                if resp and len(resp) == n + 3 and resp[1] == 0x63:
+                    break
+                if self._refused:
+                    raise MapError("refused by ECU")
+            else:
+                raise MapError("no reply")
+            out += resp[2:-1]
+        return bytes(out)
+
     def _poll_once(self):
         out = {}
+        heard = False
         slow_turn = (self._cycle % SLOW_EVERY == 0)
+        fast = FAST_PIDS
+        due = None
+        focus = FOCUS_PIDS.get(self.focus)
+        if focus:
+            # one of the others every second cycle, so nothing ever stalls
+            fast, slow_turn = focus, False
+            others = [p for p in self.pid_groups if p not in focus]
+            if others and self._cycle % 2 == 0:
+                due = others[self._cycle // 2 % len(others)]
         try:
             for pid_int, defs in self.pid_groups.items():
-                if pid_int not in FAST_PIDS and not slow_turn:
+                if pid_int not in fast and not slow_turn and pid_int != due:
                     continue
                 resp = self._get(_request_for(pid_int))
                 if not resp:
                     continue
+                heard = True
                 for sd in defs:
                     val, raw = sd.apply(resp)
                     out[sd.name] = val
                     out[sd.name + "_raw"] = raw
-                    if pid_int not in FAST_PIDS:
+                    if pid_int not in fast:
                         self._slow_cache[sd.name] = val
                         self._slow_cache[sd.name + "_raw"] = raw
+
+            # Held readings alone are not an answer. Without this a pulled
+            # cable looks like live data for ever and never reconnects.
+            if not heard:
+                return {}
 
             for k, v in self._slow_cache.items():
                 out.setdefault(k, v)
@@ -266,9 +409,18 @@ class TD5Comms:
             print("[comms] poll error: %s" % exc)
         return out
 
+    def _stamp_rate(self, data):
+        """Smoothed readings per second, so the page shows it is live."""
+        now = time.monotonic()
+        if self._last_cb is not None and now > self._last_cb:
+            hz = 1.0 / (now - self._last_cb)
+            self._hz = hz if self._hz is None else self._hz + 0.2 * (hz - self._hz)
+            data["sample_hz"] = round(self._hz, 1)
+        self._last_cb = now
+
     @staticmethod
     def _derive(out):
-        """Boost, fuel economy and AFR from the raw channels."""
+        """Boost, fuel flow, economy, AFR, lambda and active limiter."""
         mapb = out.get("map_pressure")
         atm = out.get("atm_pressure")
         if mapb is not None and atm is not None:
@@ -277,7 +429,15 @@ class TD5Comms:
         rpm = out.get("rpm") or 0
         inj = out.get("inj_qty") or 0
         spd = out.get("speed") or 0
-        maf = out.get("maf") or 0
+        air = out.get("air_mass_maf") or 0
+
+        # Always present, so a value from an earlier reading never lingers
+        for name in ("afr", "lambda", "fuel_lph", "fuel_econ", "fuel_econ_unit"):
+            out[name] = None
+        out["limiter"] = active_limiter(
+            out.get("inj_qty_raw"), out.get("driver_demand_raw"),
+            out.get("torque_limit_raw"), out.get("smoke_limit_raw"),
+            out.get("idle_demand_raw"))
 
         if rpm > 0 and inj > 0:
             # litres/hour = mg/stroke x rpm x cylinders x 60
@@ -292,31 +452,31 @@ class TD5Comms:
                 out["fuel_econ"] = round(lph, 2)
                 out["fuel_econ_unit"] = "L/hr"
 
-            if maf > 0:
-                # airmass mg/stroke = (MAF_raw x 33333) / (rpm x cylinders)
-                raw_maf = out.get("maf_raw") or (maf * 10)
-                airmass = (raw_maf * 33333.0) / (rpm * TD5_CYLINDERS)
-                out["afr"] = round(min(200.0, max(5.0, (airmass / 10.0) / inj)), 1)
+            if air > 0:
+                # both from the same 0x1D reply, so they match in time
+                out["afr"] = round(min(200.0, air / inj), 1)
+                out["lambda"] = round(min(15.0, air / inj / STOICH_AFR), 2)
 
     # ---- transaction ----------------------------------------------------
-    def _get(self, pid):
+    def _get(self, pid, timeout=None):
         req = bytearray(pid.request)
         req[-1] = _checksum(req)
         if pid is not INIT_FRAME:
             self._sleep(PID_GAP)
         self._uart.write_data(req)
-        raw = self._read(pid.response_len + len(req))
+        raw = self._read(pid.response_len + len(req), timeout)
         resp = raw[len(req):]          # strip the ECU's echo of our request
+        self._refused = len(resp) > 2 and resp[1] == 0x7F
         if len(resp) > 1 and resp[-1] == _checksum(resp) and resp[1] != 0x7F:
             return resp
         return None
 
-    def _read(self, size):
+    def _read(self, size, timeout=None):
         buf = bytearray()
         start = time.monotonic()
         while len(buf) < size:
             buf += self._uart.read_data(size - len(buf))
-            if time.monotonic() - start > READ_TIMEOUT:
+            if time.monotonic() - start > (timeout or READ_TIMEOUT):
                 break
             time.sleep(0.002)
         return buf
@@ -336,14 +496,18 @@ class TD5Comms:
     def _demo(self):
         print("[comms] demo mode running")
         t0 = time.monotonic()
+        maps = load_active()[1]
         while not self._stop.is_set():
+            if self._maps_due:
+                self._maps_due = None
+                self._tell(None, "Connect to the ECU first")
             t = time.monotonic() - t0
             # slow sweep that dwells at both ends so the redline flash shows
             s = math.sin(t * 0.22)
             shaped = math.copysign(abs(s) ** 0.55, s)
             rpm = int(600 + 3800 * (0.5 + 0.5 * shaped))
             spd = int(abs(math.sin(t * 0.08)) * 120)
-            inj = abs(math.sin(t * 0.30)) * 35 + 3
+            pedal = int(abs(math.sin(t * 0.30)) * 10000)
             maf_raw = int(rpm * 0.7 + abs(math.sin(t * 0.07)) * 200)
             atm = 1.013
             boost = abs(math.sin(t * 0.5)) * 0.45 - 0.05
@@ -363,9 +527,11 @@ class TD5Comms:
                 "map_pressure_raw": int((atm + boost) * 10000),
                 "atm_pressure": atm, "atm_pressure_raw": int(atm * 10000),
                 "maf": round(maf_raw / 10.0, 1), "maf_raw": maf_raw,
-                "inj_qty": round(inj, 2), "inj_qty_raw": int(inj * 100),
             }
+            out.update(simulated_fuelling(rpm, pedal, atm + boost,
+                                          out["air_temp"], self.sim_maps or maps))
             self._derive(out)
+            self._stamp_rate(out)
             self._data_cb(out)
             time.sleep(0.05)
 

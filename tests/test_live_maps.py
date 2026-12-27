@@ -1,0 +1,291 @@
+"""
+Fuelling and map checks that need no car, cable or screen.
+
+    python3 -m unittest discover tests
+
+The 0x1D frames are real replies from a TD5 ECU, taken from the sample
+log in hairyone/TD5Tester (Apache-2.0). The table is invented.
+"""
+import os
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+import td5_comms
+from engine_maps import (ADDRESSES, EngineMap, MapError, MatchCheck,
+                         demo_maps, find_template, list_templates, load_active,
+                         load_template, safe_name, same_maps, save_template)
+from sensor_config import DEFAULT_PATH, group_by_pid, load_sensors, save_formula
+
+DRIVING = "14 61 1D 0B 5E 29 EB 24 2F 0B 5E 06 2A 12 C0 12 78 00 00 00 18 6F"
+OVERRUN = "14 61 1D FE 0C 1E D3 1A 67 00 00 00 00 0B ED 0C E6 00 00 00 0F 07"
+IDLING = "14 61 1D FE 0C 17 FE 16 EB 01 30 04 CE 08 75 0B 6A 01 30 00 0F E7"
+ADDR = 0x13CCD6
+
+
+def frame(text):
+    return bytearray(int(b, 16) for b in text.split())
+
+
+def sensors_with(user_text):
+    with tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False) as fh:
+        fh.write(user_text)
+    try:
+        return load_sensors(fh.name, DEFAULT_PATH)
+    finally:
+        os.unlink(fh.name)
+
+
+def decode(text, rpm=2201, user=""):
+    resp = frame(text)
+    out = {"rpm": rpm}
+    for sd in group_by_pid(sensors_with(user))[0x1D]:
+        out[sd.name], out[sd.name + "_raw"] = sd.apply(resp)
+    td5_comms.TD5Comms._derive(out)
+    return out
+
+
+def to_bytes(t):
+    words = [len(t.x), len(t.z)] + t.x + (t.y or []) + sum(t.z, [])
+    return struct.pack(">%dH" % len(words), *[w & 0xFFFF for w in words])
+
+
+class Fuelling(unittest.TestCase):
+    def test_driving(self):
+        d = decode(DRIVING)
+        self.assertAlmostEqual(d["inj_qty"], 29.10)
+        self.assertAlmostEqual(d["smoke_limit"], 48.00)
+        self.assertAlmostEqual(d["torque_limit"], 47.28)
+        self.assertAlmostEqual(d["air_mass_maf"], 1073.1)
+        self.assertAlmostEqual(d["air_mass_map"], 926.3)
+        self.assertEqual(d["limiter"], "DRIVER")
+        self.assertAlmostEqual(d["lambda"], 2.54)
+
+    def test_overrun_and_idle(self):
+        d = decode(OVERRUN)
+        self.assertAlmostEqual(d["driver_demand"], -5.00)
+        self.assertEqual(d["limiter"], "CUT")
+        self.assertIsNone(d["lambda"])
+        self.assertEqual(decode(IDLING, 825)["limiter"], "IDLE")
+
+    def test_old_wrong_iq_bytes_are_corrected(self):
+        old = "[inj_qty]\npid=0x1D\nbytes=%s\nformula=raw / 100.0\n"
+        self.assertAlmostEqual(decode(DRIVING, user=old % "7,9")["inj_qty"], 29.10)
+        s = sensors_with(old % "13,15")["inj_qty"]
+        self.assertEqual((s.b0, s.b1), (13, 15))
+
+
+class Maps(unittest.TestCase):
+    def setUp(self):
+        self.t = EngineMap([5000, 6000, 7000], [1000, 2000],
+                           [[2000, 3000, 4000], [-500, 3200, 4600]])
+        self.curve = EngineMap([600, 1000, 2000], None, [[4000, 2500, 4300]])
+
+    def test_corner_blend_and_ends(self):
+        t = self.t
+        self.assertEqual(t.lookup(6000, 1000), 3000)
+        self.assertEqual(t.weights(6000, 1000), {(0, 1): 1.0})
+        self.assertAlmostEqual(t.lookup(6500, 1500), 3700)
+        self.assertAlmostEqual(sum(t.weights(5300, 1200).values()), 1.0)
+        self.assertEqual(t.lookup(12000, 9000), 4600)
+        self.assertEqual(t.lookup(100, 9000), -500)
+
+    def test_single_row(self):
+        self.assertAlmostEqual(self.curve.lookup(1500), 3400)
+        self.assertEqual(self.curve.lookup(5000), 4300)
+        self.assertEqual(self.curve.weights(1000), {(0, 1): 1.0})
+
+    def test_bytes_round_trip(self):
+        for m in (self.t, self.curve):
+            got = EngineMap.from_bytes(to_bytes(m))
+            self.assertEqual((got.x, got.y, got.z), (m.x, m.y, m.z))
+
+    def test_hex_listing(self):
+        lines = ["$%06X\t$%02X" % (ADDR + i, b)
+                 for i, b in enumerate(to_bytes(self.t))]
+        self.assertEqual(EngineMap.from_listing("\n".join(lines)).z, self.t.z)
+        for broken in (lines[:10] + lines[11:], lines[:-2], lines[2:], []):
+            with self.assertRaises(MapError):
+                EngineMap.from_listing("\n".join(broken))
+
+    def test_templates(self):
+        maps = demo_maps()
+        with tempfile.TemporaryDirectory() as top:
+            d = os.path.join(top, "t")
+            self.assertEqual((list_templates(d), load_active(d)), ([], (None, None)))
+            self.assertEqual(save_template("stock", maps, d), "stock")
+            other = dict(maps, torque=self.curve)
+            # a second one with the same name must not replace the first
+            self.assertEqual(save_template("stock", other, d), "stock_2")
+            self.assertEqual(sorted(n for n, _ in list_templates(d)), ["stock", "stock_2"])
+            self.assertEqual(load_active(d)[0], "stock_2")
+            self.assertEqual(find_template(maps, d), "stock")
+            self.assertIsNone(find_template(dict(maps, smoke=self.t), d))
+            with self.assertRaises(MapError):
+                save_template("part", {"smoke": self.t}, d)
+            with open(os.path.join(d, "stock.json"), "w") as fh:
+                fh.write("{broken")
+            self.assertIsNone(load_template("stock", d))
+            self.assertEqual([n for n, _ in list_templates(d)], ["stock_2"])
+
+    def test_names_stay_inside_the_folder(self):
+        self.assertEqual(safe_name("../../etc/passwd"), "etcpasswd")
+        self.assertTrue(safe_name(" .. ").startswith("ecu_"))
+
+    def test_match_check(self):
+        c = MatchCheck(("map", "maf"))
+        self.assertIsNone(c.matches)
+        for _ in range(60):
+            c.update({"map": 3000, "maf": 2000}, 2010)
+        self.assertEqual((c.best, c.matches), ("maf", True))
+        c.reset()
+        for _ in range(60):
+            c.update({"map": 3000, "maf": 2000}, 900)
+        self.assertFalse(c.matches)
+
+
+class FakeCable:
+    """Echoes each request, then replies as the ECU does."""
+    def __init__(self, maps=None, rpm=0x0899, refuse=False, drop=0):
+        self.asked, self.buf = [], bytearray()
+        self.memory = {}
+        self.rpm, self.refuse, self.drop = rpm, refuse, drop
+        for kind, m in (maps or {}).items():
+            for i, b in enumerate(to_bytes(m)):
+                self.memory[ADDRESSES[kind] + i] = b
+
+    def write_data(self, req):
+        self.asked.append((req[1], req[2]))
+        if req[1] == 0x23:
+            at = int.from_bytes(req[2:5], "big")
+            body = [0x03, 0x7F, 0x23, 0x12] if self.refuse else \
+                [req[5] + 1, 0x63] + [self.memory.get(at + i, 0xFF)
+                                      for i in range(req[5])]
+        elif req[2] == 0x09:
+            body = [0x04, 0x61, 0x09, self.rpm >> 8, self.rpm & 0xFF]
+        elif req[2] == 0x1D:
+            body = list(frame(DRIVING)[:-1])
+        else:
+            n = td5_comms.PID_LEN[req[2]]
+            body = ([n - 2, 0x61, req[2]] + [0x08, 0x99] * 20)[:n - 1]
+        reply = bytearray(body) + bytearray([sum(body) % 256])
+        if req[1] == 0x23 and self.drop:
+            self.drop -= 1
+            reply = reply[:4]
+        self.buf = bytearray(req) + reply
+
+    def read_data(self, n):
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+
+class Polling(unittest.TestCase):
+    def setUp(self):
+        self.c = td5_comms.TD5Comms(lambda d: None, lambda s: None)
+        self.c.pid_groups = group_by_pid(sensors_with(""))
+        self.c._uart = FakeCable()
+
+    def cycles(self, n):
+        self.c._uart.asked = []
+        rows = []
+        for _ in range(n):
+            rows.append(self.c._poll_once())
+            self.c._cycle += 1
+        return rows, [p for _, p in self.c._uart.asked]
+
+    def test_map_on_screen_is_polled_first(self):
+        for kind, first in td5_comms.FOCUS_PIDS.items():
+            self.check_focus(kind, first)
+
+    def check_focus(self, kind, first):
+        self.c.focus = kind
+        self.c._poll_once()             # start-up reads of everything
+        self.c._cycle = 0
+        others = set(self.c.pid_groups) - first
+        rows, asked = self.cycles(2 * len(others))
+        for pid in first:
+            self.assertEqual(asked.count(pid), len(rows))
+        for pid in others:
+            self.assertEqual(asked.count(pid), 1)
+        self.assertTrue(all(r["smoke_limit"] is not None for r in rows))
+
+    def test_other_pages_are_unchanged(self):
+        _, asked = self.cycles(5)
+        self.assertEqual((asked.count(0x0D), asked.count(0x1C)), (5, 5))
+
+    def test_silence_is_noticed(self):
+        self.cycles(3)
+        self.c._uart.write_data = lambda req: None
+        rows, _ = self.cycles(2)
+        self.assertEqual(rows, [{}, {}])
+
+    def test_only_live_data_requests_are_sent(self):
+        self.c.focus = "driver"
+        self.cycles(20)
+        self.assertEqual({service for service, _ in self.c._uart.asked}, {0x21})
+
+
+class ReadingMaps(unittest.TestCase):
+    def read(self, cable, how="asked"):
+        c = td5_comms.TD5Comms(lambda d: None, lambda s: None)
+        c._uart, got = cable, []
+        c.maps_cb = lambda maps, message, busy: got.append((maps, message, busy))
+        c._maps_due = how
+        c._serve_maps()
+        self.assertFalse(got[-1][2])                  # always says it has finished
+        self.assertIsNone(c._maps_due)
+        return got[-1][:2]
+
+    def test_request_matches_the_captured_one(self):
+        self.assertEqual(bytes(td5_comms.memory_request(0x111D00, 0x40).request),
+                         bytes.fromhex("0523111d004096"))
+
+    def test_reads_all_three(self):
+        cable = FakeCable(demo_maps(), rpm=0)
+        maps, message = self.read(cable, "auto")
+        self.assertTrue(same_maps(maps, demo_maps()), message)
+        self.assertEqual({s for s, _ in cable.asked}, {0x21, 0x23})
+
+    def test_automatic_read_waits_for_a_stopped_engine(self):
+        cable = FakeCable(demo_maps(), rpm=800)
+        maps, message = self.read(cable, "auto")
+        self.assertIsNone(maps)
+        self.assertNotIn(0x23, {s for s, _ in cable.asked})
+        self.assertIsNotNone(self.read(cable, "asked")[0])
+
+    def test_garbled_replies_are_read_again(self):
+        self.assertIsNotNone(self.read(FakeCable(demo_maps(), drop=2))[0])
+
+    def test_failures_hand_over_nothing(self):
+        maps, message = self.read(FakeCable(demo_maps(), refuse=True))
+        self.assertIsNone(maps)
+        self.assertIn("refused", message)
+        part = demo_maps()
+        del part["torque"]
+        maps, message = self.read(FakeCable(part))
+        self.assertIsNone(maps)
+        self.assertIn("torque", message)
+        self.assertIsNone(self.read(FakeCable(demo_maps(), drop=99))[0])
+
+
+class SensorEditor(unittest.TestCase):
+    def test_sensor_only_in_the_template_can_be_edited(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "s.cfg")
+            with open(path, "w") as fh:
+                fh.write("# mine\n[rpm]\npid = 0x09\nbytes = 3,5\nformula = raw\n")
+            self.assertEqual(save_formula("pedal", "raw / 50.0", path), (True, "saved"))
+            self.assertEqual(save_formula("rpm", "raw * 2", path), (True, "saved"))
+            self.assertFalse(save_formula("nothing", "raw", path)[0])
+            s = load_sensors(path, DEFAULT_PATH)
+            self.assertEqual((s["pedal"].formula_text, s["pedal"].b0, s["rpm"].formula_text),
+                             ("raw / 50.0", 7, "raw * 2"))
+            with open(path) as fh:
+                self.assertIn("# mine", fh.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

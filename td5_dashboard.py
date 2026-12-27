@@ -1,10 +1,11 @@
 """
 td5_dashboard.py — Land Rover TD5 touchscreen dashboard
-Raspberry Pi 5, Debian Bookworm Lite 64-bit, 800x480 DSI panel.
+Raspberry Pi 5, Debian Bookworm Lite 64-bit, 1024x600 HDMI panel.
 
-Two pages, toggled by the PAGE button:
+Three pages, cycled by the PAGE button:
   1  Gauge view  - RPM band, 9 shift lights, eight data cells
-  2  Raw view    - every sensor with its formula, scaled value and raw int
+  2  Map view    - smoke, driver and torque maps with the live position lit up
+  3  Raw view    - every sensor with its formula, scaled value and raw int
 
 At maximum RPM the band segments and the lights flash in their own
 zone colours (green stays green, amber stays amber, red stays red).
@@ -24,6 +25,9 @@ import pygame
 
 from csv_logger import CSVLogger, list_drives, safe_filename
 import network
+from engine_maps import (KINDS, MapError, MatchCheck, demo_maps, find_template,
+                         list_templates, load_active, load_template, safe_name,
+                         save_template, set_active)
 from sensor_config import load_sensors, save_formula
 from td5_comms import ConnectionState, TD5Comms, detect_devices
 
@@ -69,6 +73,19 @@ BAND_LABEL_Y = 274          # RPM / speed overlay baseline
 CELL_Y0, CELL_H = 332, 98
 CELL_COLS = 4
 STATUS_Y = 532
+
+# ---- map page -----------------------------------------------------------
+GRID_X, GRID_Y = 66, 34     # top left of the first cell
+GRID_W, GRID_H = 734, 490
+SIDE_X = 816
+LIMITER_INFO = {
+    "SMOKE": (R_LIT, "SMOKE"),
+    "TORQUE": (Y_LIT, "TORQUE"),
+    "DRIVER": (G_LIT, "DRIVER"),
+    "IDLE": (CYAN, "IDLE"),
+    "CUT": (DIM, "FUEL CUT"),
+    "OTHER": (WHITE, "OTHER"),
+}
 
 
 def smoothstep(v):
@@ -116,6 +133,7 @@ def fmt(value, spec="{:.1f}"):
 
 class Page(Enum):
     GAUGE = auto()
+    MAPS = auto()
     RAW = auto()
 
 
@@ -127,6 +145,7 @@ class Modal(Enum):
     KEYBOARD = auto()
     FORMULA = auto()
     NETWORK = auto()
+    TEMPLATES = auto()
 
 
 class _NullLogger:
@@ -200,11 +219,32 @@ class Dashboard:
 
         self.logger = _NullLogger() if preview else CSVLogger(
             self.sensor_names,
-            extra_names=["boost_bar", "fuel_lph", "fuel_econ", "afr"],
+            extra_names=["boost_bar", "fuel_lph", "fuel_econ", "afr",
+                         "lambda", "limiter"],
         )
 
         self.r_rec = pygame.Rect(0, 0, 1, 1)
         self.r_page = pygame.Rect(0, 0, 1, 1)
+        self.r_grid = pygame.Rect(0, 0, SIDE_X - 8, STATUS_Y)
+
+        # The maps being shown: the template last used, or invented ones
+        # until this ECU has been read.
+        self.template, maps = load_active()
+        self.maps = maps or demo_maps()
+        self.unsaved = None         # maps read from the ECU, not yet saved
+        self.map_msg = ""
+        self.map_busy = False
+        self.want_templates = False     # set by the comms thread
+        self.template_list = []
+        self.template_rects = []
+        self.template_top = 0
+        self.r_template = pygame.Rect(SIDE_X, 412, W - SIDE_X - 12, 50)
+        self.map_kind = "smoke"
+        self.checks = {"smoke": MatchCheck(("map", "maf")),
+                       "driver": MatchCheck(), "torque": MatchCheck()}
+        self.r_tabs = {kind: pygame.Rect(SIDE_X + i * 67, 474, 62, 52)
+                       for i, kind in enumerate(KINDS)}
+        self.show_lambda = False
         self.r_conn = pygame.Rect(0, 0, 1, 1)
         self.r_pwr = pygame.Rect(0, 0, 1, 1)
 
@@ -215,7 +255,7 @@ class Dashboard:
         self.kb_text = ""
         self.kb_rects = {}
         self.kb_layer = "lower"
-        self.kb_mode = "filename"      # filename | wifi
+        self.kb_mode = "filename"      # filename | wifi | template
         self.kb_mask = False
         self.kb_title = ""
 
@@ -437,17 +477,119 @@ class Dashboard:
         self._deadline = time.monotonic() + max(timeout, 0.1)
         self.comms = TD5Comms(self._on_data, self._on_state,
                               connect_timeout=timeout)
+        self.comms.maps_cb = self._on_maps
+        self._set_focus()
         self.thread = threading.Thread(target=self.comms.run, daemon=True)
         self.thread.start()
 
     def _on_data(self, data):
         with self._lock:
             self._data.update(data)
+            self._check_maps(data)
         self.logger.update(data)
+
+    def _on_maps(self, maps, message, busy):
+        """
+        Progress and results of a map read. Runs on the comms thread, so it
+        only sets values; the window itself is opened by the main loop.
+        """
+        known = find_template(maps) if maps else None
+        if known:
+            message = 'ECU has the maps in "%s"' % known
+            try:
+                set_active(known)
+            except OSError as exc:
+                print("[dash] templates: %s" % exc)
+        elif maps:
+            message = "Maps read from the ECU. Save them as a template to keep them."
+        with self._lock:
+            self.map_msg, self.map_busy = message, busy
+            if maps:
+                self.maps = maps
+                self.template = known
+                self.unsaved = None if known else maps
+                self.want_templates = not known
+                for check in self.checks.values():
+                    check.reset()
+
+    @property
+    def showing_unsaved(self):
+        """Maps just read are on screen, rather than a saved template."""
+        return self.unsaved is not None and self.maps is self.unsaved
+
+    def _open_templates(self):
+        self.template_list = list_templates()
+        self.template_top = 0
+        self.modal = Modal.TEMPLATES
+        self.modal_rects = {}
+
+    def _use_template(self, name):
+        maps = load_template(name)
+        if maps is None:
+            self.map_msg = 'Cannot use "%s"' % name
+            return
+        with self._lock:
+            self.maps, self.template = maps, name
+            for check in self.checks.values():
+                check.reset()
+            self.map_msg = 'Showing "%s"' % name
+        if self.comms:
+            self.comms.sim_maps = maps
+        try:
+            set_active(name)
+        except OSError as exc:
+            self.map_msg = "Cannot remember choice: %s" % exc.strerror
+
+    def _save_unsaved(self, name):
+        """Keep the maps just read. On success, show them live."""
+        try:
+            saved = save_template(name, self.unsaved)
+        except (OSError, MapError) as exc:
+            self.map_msg = "Not saved: %s" % exc
+            self._open_templates()
+            return
+        with self._lock:
+            self.maps, self.template, self.unsaved = self.unsaved, saved, None
+            for check in self.checks.values():
+                check.reset()
+            self.map_msg = 'Saved "%s"' % saved
+        self.modal = Modal.NONE
+        self.page = Page.MAPS
+        self._set_focus()
+
+    def _read_maps(self):
+        if self.comms is None or self._state is not ConnectionState.CONNECTED:
+            self.map_msg = "Connect to the ECU first"
+            return
+        self.map_msg, self.map_busy = "Reading maps", True
+        self.comms.request_maps()
+
+    def _check_maps(self, data):
+        """Does each map give what the ECU reports?"""
+        rpm = data.get("rpm_raw")
+        if rpm is None or rpm < 400:
+            return
+        air = {n: data.get("air_mass_%s_raw" % n) for n in ("map", "maf")}
+        limit = data.get("smoke_limit_raw")
+        if limit is not None and None not in air.values():
+            m = self.maps["smoke"]
+            self.checks["smoke"].update(
+                {n: m.lookup(a, rpm) for n, a in air.items()}, limit)
+        limit = data.get("torque_limit_raw")
+        if limit is not None:
+            self.checks["torque"].update(
+                {"": self.maps["torque"].lookup(rpm)}, limit)
+        # off the pedal every map gives the same answer, so it proves nothing
+        pedal, demand = data.get("pedal_raw"), data.get("driver_demand_raw")
+        if demand is not None and pedal is not None and pedal > 300:
+            self.checks["driver"].update(
+                {"": self.maps["driver"].lookup(pedal, rpm)}, demand)
 
     def _on_state(self, state):
         with self._lock:
             self._state = state
+            if state is not ConnectionState.CONNECTED:
+                self.map_busy = False
 
     # ---- main loop ------------------------------------------------------
     def run(self):
@@ -466,6 +608,10 @@ class Dashboard:
                     if time.monotonic() - self.splash_start >= self.SPLASH_SECONDS:
                         self.in_splash = False
                 else:
+                    # never on top of something the user is in the middle of
+                    if self.want_templates and self.modal is Modal.NONE:
+                        self.want_templates = False
+                        self._open_templates()
                     self._draw(data, state)
                 self.clock.tick(FPS)
         except KeyboardInterrupt:
@@ -532,6 +678,27 @@ class Dashboard:
                     return
             return
 
+        if self.modal is Modal.TEMPLATES:
+            for name, rect in self.template_rects:
+                if rect.collidepoint(pos):
+                    self._use_template(name)
+                    return
+            for name, rect in self.modal_rects.items():
+                if rect.collidepoint(pos):
+                    if name == "read":
+                        self._read_maps()
+                    elif name == "save":
+                        self._open_keyboard("template", "Name for this template",
+                                            datetime.now().strftime("ecu_%d%b_%H%M").lower())
+                    elif name == "more":
+                        self.template_top += self.TEMPLATE_ROWS
+                        if self.template_top >= len(self.template_list):
+                            self.template_top = 0
+                    else:
+                        self._modal_action(name)
+                    return
+            return
+
         if self.modal is Modal.FORMULA:
             for key, rect in self.edit_rects.items():
                 if rect.collidepoint(pos):
@@ -556,6 +723,17 @@ class Dashboard:
             self._record_button()
         elif self.r_page.collidepoint(pos):
             self._toggle_page()
+        elif self.page is Page.MAPS:
+            if self.r_template.collidepoint(pos):
+                self._open_templates()
+                return
+            for kind, rect in self.r_tabs.items():
+                if rect.collidepoint(pos):
+                    self.map_kind = kind
+                    self._set_focus()
+                    return
+            if self.map_kind == "smoke" and self.r_grid.collidepoint(pos):
+                self.show_lambda = not self.show_lambda
         elif self.page is Page.RAW:
             for name, rect in self.row_rects:
                 if rect.collidepoint(pos):
@@ -588,7 +766,8 @@ class Dashboard:
 
     def _keyboard_key(self, key):
         if key == "__cancel__":
-            self.modal = Modal.NETWORK if self.kb_mode == "wifi" else Modal.NONE
+            self.modal = {"wifi": Modal.NETWORK,
+                          "template": Modal.TEMPLATES}.get(self.kb_mode, Modal.NONE)
             self.kb_text = ""
         elif key == "__back__":
             self.kb_text = self.kb_text[:-1]
@@ -623,6 +802,12 @@ class Dashboard:
                 self._refresh_network()
 
             threading.Thread(target=join, daemon=True).start()
+        elif self.kb_mode == "template":
+            name, self.kb_text = self.kb_text, ""
+            if self.unsaved:
+                self._save_unsaved(name)
+            else:
+                self.modal = Modal.TEMPLATES
         else:
             if self.chosen_drive:
                 if not self.logger.start(self.chosen_drive["path"], self.kb_text):
@@ -742,8 +927,15 @@ class Dashboard:
         return value, ""
 
     def _toggle_page(self):
-        self.page = Page.RAW if self.page is Page.GAUGE else Page.GAUGE
+        order = [Page.GAUGE, Page.MAPS, Page.RAW]
+        self.page = order[(order.index(self.page) + 1) % len(order)]
         self.scroll = 0
+        self._set_focus()
+
+    def _set_focus(self):
+        """Poll what the map on screen needs faster than the rest."""
+        if self.comms:
+            self.comms.focus = self.map_kind if self.page is Page.MAPS else None
 
     def _modal_action(self, name):
         if name == "cancel":
@@ -818,6 +1010,8 @@ class Dashboard:
         sc.fill(BG)
         if self.page is Page.GAUGE:
             self._draw_gauge_page(sc, data)
+        elif self.page is Page.MAPS:
+            self._draw_map_page(sc, data)
         else:
             self._draw_raw_page(sc, data)
         self._draw_status(sc, state)
@@ -906,7 +1100,7 @@ class Dashboard:
                          (W - 40, BAND_LABEL_Y + 10), 1)
 
     def _draw_cells(self, sc, data):
-        econ_unit = data.get("fuel_econ_unit", "MPG")
+        econ_unit = data.get("fuel_econ_unit") or ""
         cells = [
             ("COOLANT", fmt(data.get("coolant_temp"), "{:.0f}"), "C"),
             ("BOOST", fmt(data.get("boost_bar"), "{:+.3f}"), "Bar"),
@@ -936,6 +1130,206 @@ class Dashboard:
             if uni:
                 sc.blit(uni, (cx + cw - 14 - uni.get_width(),
                               cy + CELL_H - uni.get_height() - 14))
+
+    # ---- map page -------------------------------------------------------
+    def _draw_map_page(self, sc, data):
+        kind = self.map_kind
+        rpm = data.get("rpm_raw")
+        if kind == "torque":
+            x = rpm
+            self._draw_curve(sc, data, self.maps[kind], rpm)
+        else:
+            x = data.get("pedal_raw" if kind == "driver" else
+                         "air_mass_%s_raw" % self.checks["smoke"].best)
+            self._draw_grid(sc, data, self.maps[kind], kind, x, rpm)
+        self._draw_map_side(sc, data, kind, x, rpm)
+
+    def _draw_grid(self, sc, data, table, kind, x, rpm):
+        using = table.weights(x, rpm) if None not in (x, rpm) else {}
+        lit = LIMITER_INFO[kind.upper()][0] \
+            if data.get("limiter") == kind.upper() else (120, 132, 190)
+        lam = kind == "smoke" and self.show_lambda
+        per = 10.0 if kind == "smoke" else 100.0
+
+        ncol, nrow = len(table.x), len(table.y)
+        cw, ch = GRID_W / float(ncol), GRID_H / float(nrow)
+        font = self.f_row if cw >= 62 and ch >= 26 else self.f_lbl
+        lo = min(min(r) for r in table.z)
+        hi = max(max(r) for r in table.z)
+
+        sc.blit(self.f_lbl.render("rpm", True, DIM), (12, 10))
+        for c, a in enumerate(table.x):
+            on = any(k[1] == c for k in using)
+            text = "%g" % round(a / per, 1) + ("%" if kind == "driver" else "")
+            head = self.f_lbl.render(text, True, WHITE if on else (130, 134, 165))
+            sc.blit(head, (GRID_X + (c + 0.5) * cw - head.get_width() / 2, 10))
+
+        for r, n in enumerate(table.y):
+            y = GRID_Y + r * ch
+            on = any(k[0] == r for k in using)
+            head = self.f_lbl.render(str(n), True,
+                                     WHITE if on else (130, 134, 165))
+            sc.blit(head, (GRID_X - 12 - head.get_width(),
+                           y + (ch - head.get_height()) / 2))
+            for c in range(ncol):
+                share = using.get((r, c), 0.0)
+                heat = (table.z[r][c] - lo) / float(max(1, hi - lo))
+                base = (12 + 12 * heat, 22 + 34 * heat, 48 + 62 * heat)
+                mix = 0.25 + 0.75 * share if share > 0.005 else 0.0
+                fill = [int(b + (l * 0.72 - b) * mix) for b, l in zip(base, lit)]
+                rect = pygame.Rect(round(GRID_X + c * cw), round(y),
+                                   int(cw) - 2, int(ch) - 2)
+                pygame.draw.rect(sc, fill, rect)
+                if mix:
+                    pygame.draw.rect(sc, WHITE, rect, 2)
+                text = "%.2f" % table.cell_lambda(r, c) if lam \
+                    else "%.1f" % (table.z[r][c] / 100.0)
+                surf = font.render(text, True, WHITE if mix else (176, 184, 212))
+                sc.blit(surf, (rect.centerx - surf.get_width() // 2,
+                               rect.centery - surf.get_height() // 2))
+
+    def _draw_curve(self, sc, data, table, rpm):
+        """The torque map is one row, so it reads better as a line."""
+        left, right, top, bottom = GRID_X, GRID_X + GRID_W - 14, 36, 488
+        x0, x1 = table.x[0], table.x[-1]
+        peak = max(table.z[0]) / 100.0
+        ymax = 10.0 * math.ceil((peak + 4) / 10.0)
+
+        def px(n):
+            n = max(x0, min(x1, n))
+            return int(left + (right - left) * (n - x0) / float(x1 - x0))
+
+        def py(mg):
+            return int(bottom - (bottom - top) * max(0.0, min(ymax, mg)) / ymax)
+
+        sc.blit(self.f_lbl.render("mg", True, DIM), (12, 10))
+        for mg in range(0, int(ymax) + 1, 10):
+            pygame.draw.line(sc, LINE, (left, py(mg)), (right, py(mg)), 1)
+            lab = self.f_lbl.render(str(mg), True, (130, 134, 165))
+            sc.blit(lab, (left - 12 - lab.get_width(), py(mg) - 8))
+        for n in range(500 * math.ceil(x0 / 500.0), x1 + 1, 500):
+            pygame.draw.line(sc, LINE, (px(n), top), (px(n), bottom), 1)
+            lab = self.f_lbl.render(str(n), True, (130, 134, 165))
+            sc.blit(lab, (min(px(n) - lab.get_width() // 2,
+                              SIDE_X - 12 - lab.get_width()), bottom + 8))
+
+        active = data.get("limiter") == "TORQUE"
+        points = [(px(n), py(v / 100.0)) for n, v in zip(table.x, table.z[0])]
+        pygame.draw.lines(sc, Y_LIT if active else (150, 134, 60),
+                          False, points, 4 if active else 3)
+        using = {c for _, c in table.weights(rpm)} if rpm is not None else set()
+        for i, ((x, y), v) in enumerate(zip(points, table.z[0])):
+            on = i in using
+            pygame.draw.circle(sc, WHITE if on else (150, 134, 60), (x, y), 5)
+            lab = self.f_lbl.render("%.1f" % (v / 100.0), True,
+                                    WHITE if on else (176, 184, 212))
+            before = points[i - 1][1] if i else y
+            after = points[i + 1][1] if i + 1 < len(points) else y
+            lx = x - lab.get_width() // 2
+            if y - before > 25 and (after - y > 25 or i + 1 == len(points)):
+                lx, ly = x + 10, y - 18         # falling steeply: to the right
+            elif y - before > 25 and y - after > 25:
+                ly = y + 11                     # bottom of a dip
+            else:                               # close together: alternate
+                ly = y - 25 if i % 2 == 0 else y + 11
+            sc.blit(lab, (min(lx, SIDE_X - 6 - lab.get_width()), ly))
+
+        if rpm is None:
+            return
+        x = px(rpm)
+        pygame.draw.line(sc, (150, 158, 190), (x, top), (x, bottom), 1)
+        pygame.draw.circle(sc, Y_LIT, (x, py(table.lookup(rpm) / 100.0)), 9)
+        iq = data.get("inj_qty")
+        if iq is not None:
+            pygame.draw.circle(sc, BG, (x, py(iq)), 11)
+            pygame.draw.circle(sc, WHITE, (x, py(iq)), 8)
+        pygame.draw.circle(sc, WHITE, (left + 14, bottom - 48), 7)
+        sc.blit(self.f_small.render("injected now", True, (176, 184, 212)),
+                (left + 28, bottom - 57))
+        pygame.draw.circle(sc, Y_LIT, (left + 14, bottom - 24), 7)
+        sc.blit(self.f_small.render("limit now", True, (176, 184, 212)),
+                (left + 28, bottom - 33))
+
+    def _draw_map_side(self, sc, data, kind, x, rpm):
+        table, check = self.maps[kind], self.checks[kind]
+        colour, text = LIMITER_INFO.get(data.get("limiter"), (DIM, "--"))
+        sc.blit(self.f_lbl.render("FUEL SET BY", True, (130, 134, 165)), (SIDE_X, 10))
+        sc.blit(self.f_mh.render(text, True, colour), (SIDE_X, 26))
+
+        iq = data.get("inj_qty")
+        reported = data.get({"smoke": "smoke_limit", "driver": "driver_demand",
+                             "torque": "torque_limit"}[kind])
+        calc = None if None in (x, rpm) else table.lookup(x, rpm) / 100.0
+        room = None if None in (iq, reported) else reported - iq
+        rows = [("RPM", fmt(rpm, "{:d}"), "")]
+        if kind == "smoke":
+            rows.append(("AIR (%s)" % check.best.upper(),
+                         fmt(None if x is None else x / 10.0, "{:.0f}"), "mg"))
+        else:
+            rows.append(("PEDAL", fmt(data.get("pedal"), "{:.0f}"), "%"))
+        rows += [
+            ("INJECTED", fmt(iq, "{:.1f}"), "mg"),
+            ("LAMBDA (MAF)", fmt(data.get("lambda"), "{:.2f}"), "")
+            if kind == "smoke" else ("ROOM LEFT", fmt(room, "{:+.1f}"), "mg"),
+            ("THIS MAP GIVES", fmt(calc, "{:.1f}"), "mg"),
+            ("ECU REPORTS", fmt(reported, "{:.1f}"), "mg"),
+        ]
+        hz = self.f_lbl.render(fmt(data.get("sample_hz"), "{:.1f}") + "/s",
+                               True, DIM)
+        sc.blit(hz, (W - 12 - hz.get_width(), 10))
+        y = 64
+        for label, value, unit in rows:
+            sc.blit(self.f_lbl.render(label, True, (130, 134, 165)), (SIDE_X, y))
+            val = self.f_mh.render(value, True, WHITE)
+            sc.blit(val, (SIDE_X, y + 14))
+            if unit:
+                sc.blit(self.f_lbl.render(unit, True, DIM),
+                        (SIDE_X + val.get_width() + 7, y + 27))
+            y += 49
+
+        ok = check.matches
+        if table.source == "demo":
+            note = ("Example map, not yours", WARN_C)
+        elif ok is None:
+            note = ("Press pedal to check" if kind == "driver"
+                    else "Checking map...", DIM)
+        else:
+            note = ("Map matches ECU", OK_C) if ok else ("Map does not match", ERR_C)
+        notes = [note]
+        if kind == "smoke":
+            if x is not None and x > table.x[-1]:
+                notes.append(("Air is off the map", Y_LIT))
+            else:
+                notes.append(("Showing %s. Tap map" % (
+                    "lambda" if self.show_lambda else "mg"), DIM))
+        for text, col in notes:
+            sc.blit(self.f_small.render(text, True, col), (SIDE_X, y + 4))
+            y += 22
+
+        rect = self.r_template
+        warn = self.showing_unsaved or self.template is None
+        pygame.draw.rect(sc, (22, 24, 40), rect, border_radius=5)
+        pygame.draw.rect(sc, WARN_C if warn else (64, 70, 104), rect,
+                         2 if warn else 1, border_radius=5)
+        sc.blit(self.f_lbl.render("TEMPLATE", True, (130, 134, 165)),
+                (rect.x + 10, rect.y + 6))
+        name = "NOT SAVED" if self.showing_unsaved else self.template or "none"
+        sc.blit(self.f_btn.render(name if len(name) < 19 else name[:17] + "..",
+                                  True, WHITE), (rect.x + 10, rect.y + 24))
+
+        # a tab lights up in its own colour while its map is setting the fuel
+        for name, rect in self.r_tabs.items():
+            chosen = name == kind
+            setting = data.get("limiter") == name.upper()
+            pygame.draw.rect(sc, (0, 70, 130) if chosen else (22, 24, 40),
+                             rect, border_radius=5)
+            pygame.draw.rect(sc, LIMITER_INFO[name.upper()][0] if setting
+                             else (64, 70, 104), rect, 4 if setting else 1,
+                             border_radius=5)
+            lab = self.f_lbl.render(name.upper(), True,
+                                    WHITE if chosen or setting else (176, 184, 212))
+            sc.blit(lab, (rect.centerx - lab.get_width() // 2,
+                          rect.centery - lab.get_height() // 2))
 
     # ---- raw page -------------------------------------------------------
     def _draw_raw_page(self, sc, data):
@@ -1000,6 +1394,8 @@ class Dashboard:
             ConnectionState.DEMO: (DEMO_C, "DEMO MODE"),
         }
         colour, message = info.get(state, (DIM, "-"))
+        if state is ConnectionState.CONNECTED and self.map_busy:
+            colour, message = WARN_C, self.map_msg
         if state is ConnectionState.CONNECTING:
             left = max(0, self._deadline - time.monotonic())
             message = "Connecting... %ds" % int(left)
@@ -1074,6 +1470,8 @@ class Dashboard:
             self._modal_formula(sc, self._last_data)
         elif self.modal is Modal.NETWORK:
             self._modal_network(sc)
+        elif self.modal is Modal.TEMPLATES:
+            self._modal_templates(sc)
         elif self.modal is Modal.DRIVE:
             self._modal_drive(sc)
         elif self.modal is Modal.KEYBOARD:
@@ -1325,6 +1723,64 @@ class Dashboard:
         self._button(sc, r_close, DARK, "Close", DIM)
         self.modal_rects = {"rescan": r_scan, "cancel": r_close}
 
+    # ---- map templates --------------------------------------------------
+    TEMPLATE_ROWS = 4
+
+    def _modal_templates(self, sc):
+        mw, mh = 680, 440
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+        title = self.f_mh.render("Map templates", True, WHITE)
+        sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 14))
+        pygame.draw.line(sc, LINE, (mx + 20, my + 52), (mx + mw - 20, my + 52), 1)
+
+        text = self.map_msg or "Read the maps from the ECU, then save them."
+        colour = WARN_C if self.map_busy or self.showing_unsaved else (176, 184, 212)
+        sc.blit(self.f_small.render(text[:74], True, colour), (mx + 24, my + 62))
+
+        self.template_rects = []
+        rows = self.template_list[self.template_top:
+                                  self.template_top + self.TEMPLATE_ROWS]
+        y = my + 92
+        if not rows:
+            sc.blit(self.f_mb.render("No templates saved yet", True, DIM),
+                    (mx + 24, y + 12))
+        for name, when in rows:
+            rect = pygame.Rect(mx + 20, y, mw - 40, 54)
+            on = name == self.template and not self.showing_unsaved
+            pygame.draw.rect(sc, (0, 52, 96) if on else (22, 24, 40), rect,
+                             border_radius=7)
+            pygame.draw.rect(sc, (0, 120, 210) if on else (60, 64, 94), rect, 1,
+                             border_radius=7)
+            sc.blit(self.f_mb.render(name, True, WHITE), (rect.x + 16, rect.y + 7))
+            sc.blit(self.f_small.render("saved %s" % when, True, (130, 134, 165)),
+                    (rect.x + 16, rect.y + 31))
+            if on:
+                tag = self.f_btn.render("IN USE", True, OK_C)
+                sc.blit(tag, (rect.right - 18 - tag.get_width(), rect.y + 18))
+            self.template_rects.append((name, rect))
+            y += 60
+
+        self.modal_rects = {}
+        if len(self.template_list) > self.TEMPLATE_ROWS:
+            more = pygame.Rect(mx + 20, my + 334, mw - 40, 34)
+            self._button(sc, more, DARK, "More templates")
+            self.modal_rects["more"] = more
+        by, bh = my + mh - 62, 46
+        read = pygame.Rect(mx + 20, by, 218, bh)
+        save = pygame.Rect(mx + 248, by, 262, bh)
+        close = pygame.Rect(mx + 520, by, mw - 540, bh)
+        self._button(sc, read, DARK if self.map_busy else (0, 60, 130),
+                     "Reading..." if self.map_busy else "Read from ECU")
+        if not self.map_busy:
+            self.modal_rects["read"] = read
+        if self.unsaved and not self.map_busy:
+            self._button(sc, save, (0, 110, 50), "Save as template")
+            self.modal_rects["save"] = save
+        self._button(sc, close, DARK, "Close")
+        self.modal_rects["cancel"] = close
+
     # ---- drive picker ---------------------------------------------------
     def _modal_drive(self, sc):
         mw, mh = 620, 400
@@ -1396,6 +1852,9 @@ class Dashboard:
         elif self.kb_mode == "filename":
             shown = safe_filename(self.kb_text) if self.kb_text else ""
             hint = "(default name)"
+        elif self.kb_mode == "template":
+            shown = safe_name(self.kb_text) if self.kb_text.strip() else ""
+            hint = "(default name)"
         else:
             shown, hint = self.kb_text, ""
         txt = self.f_mb.render(shown or hint, True, WHITE if shown else DIM)
@@ -1438,7 +1897,8 @@ class Dashboard:
             ("__back__", "back", 112, (52, 38, 20), WHITE),
             ("__clear__", "clear", 112, (52, 38, 20), WHITE),
             ("__cancel__", "cancel", 112, (48, 24, 28), (220, 150, 160)),
-            ("__ok__", "JOIN" if self.kb_mode == "wifi" else "START", 134,
+            ("__ok__", {"wifi": "JOIN", "template": "SAVE"}.get(
+                self.kb_mode, "START"), 134,
              (0, 110, 50), WHITE),
         ]
         total = sum(a[2] for a in actions) + gap * (len(actions) - 1)

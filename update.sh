@@ -27,9 +27,9 @@ if [ -f sensors.cfg ] && [ -f sensors.default.cfg ]; then
           done)
   if [ -n "$NEW" ]; then
     echo
-    echo "NOTE: sensors.default.cfg has sections your sensors.cfg lacks:"
+    echo "NOTE: using the default settings for sensors not in your sensors.cfg:"
     echo "$NEW" | sed 's/^/      /'
-    echo "      Copy them across by hand if you want them."
+    echo "      Copy a section across only if you want to change or hide it."
   fi
 fi
 

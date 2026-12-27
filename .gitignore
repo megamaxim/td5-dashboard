@@ -26,3 +26,6 @@ logo.png
 *.swp
 .DS_Store
 Thumbs.db
+
+# ---- your ECU maps (never tracked) ----
+map_templates/
