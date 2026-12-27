@@ -85,8 +85,8 @@ speed figures, and eight data cells. At maximum RPM the band and lights flash,
 each keeping its own zone colour.
 
 **Map page** — the smoke limiter, driver wish and torque limiter maps with the live
-position lit up, and which one is setting the fuel. With the ignition on and the
-engine off, the maps are read from the ECU and you save them as a template. See
+position lit up, and which one is setting the fuel. You read the
+maps from the ECU with a button and save them as a template. See
 [docs/LIVE_MAPS.md](docs/LIVE_MAPS.md).
 
 **Raw page** — every sensor listed with its PID, formula, scaled value and raw
@@ -367,6 +367,7 @@ findmnt /media/td5usb
 | `preview.py` | desktop simulator, no Pi needed |
 | `fb_output.py` | framebuffer output path |
 | `touch_input.py` | reads the touchscreen from /dev/input |
+| `ecu-test.py` | shows every byte of the ECU login |
 | `touch-test.py` | touch checker and orientation helper |
 | `network.py` | WiFi control through NetworkManager |
 | `add-wifi.sh` | add or manage WiFi networks over SSH |
@@ -394,6 +395,7 @@ findmnt /media/td5usb
 | wrong resolution or no picture | `modetest -c \| grep -A3 connected`; try `TD5_HDMI_PORT=HDMI-A-2 bash install.sh` |
 | `kmsdrm not available` | user must be in `video` and `render` groups — reboot after installing |
 | cable not found | `lsusb \| grep 0403`; confirm `ftdi_sio` is blacklisted; reboot |
+| connects, then drops after a few seconds | `journalctl -u td5-dashboard -n 60 \| grep comms` shows the last fault, with the bytes that came back; it is also under **CONNECT** |
 | values all `--` | wrong formula or PID — switch to the raw page and look at the raw column |
 | no USB logging | `findmnt /media/td5usb`; if empty, `sudo udevadm control --reload-rules` then re-insert the stick |
 | touch does nothing | run `./venv/bin/python touch-test.py`; user must be in the `input` group |

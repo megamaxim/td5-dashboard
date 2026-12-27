@@ -608,10 +608,13 @@ class Dashboard:
                     if time.monotonic() - self.splash_start >= self.SPLASH_SECONDS:
                         self.in_splash = False
                 else:
-                    # never on top of something the user is in the middle of
-                    if self.want_templates and self.modal is Modal.NONE:
+                    # if the window was closed during the read, bring it back,
+                    # but never on top of something else
+                    if self.want_templates and self.modal in (
+                            Modal.NONE, Modal.TEMPLATES):
                         self.want_templates = False
-                        self._open_templates()
+                        if self.modal is Modal.NONE:
+                            self._open_templates()
                     self._draw(data, state)
                 self.clock.tick(FPS)
         except KeyboardInterrupt:
@@ -1931,6 +1934,9 @@ class Dashboard:
         }
         colour, message = info.get(state, (DIM, "-"))
         pygame.draw.circle(sc, colour, (mx + 26, my + 66), 6)
+        fault = self.comms.fault if self.comms else ""
+        if fault and state is not ConnectionState.DEMO:
+            message += "   Last fault: " + fault[:34]
         sc.blit(self.f_small.render(message, True, colour), (mx + 40, my + 59))
 
         sc.blit(self.f_small.render("Detected devices:", True, DIM), (mx + 18, my + 90))

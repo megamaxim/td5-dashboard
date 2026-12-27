@@ -43,7 +43,8 @@ Pid = namedtuple("Pid", ["request", "response_len"])
 
 # ---- timing -------------------------------------------------------------
 PID_GAP = 0.050          # 50 ms between requests (spec minimum ~29 ms)
-READ_TIMEOUT = 0.080     # 80 ms to receive one response
+READ_TIMEOUT = 0.250     # give up on a reply after this; a normal one takes 50 ms
+LINK_LOST = 4.0          # reconnect after this long with no good reply
 SLOW_EVERY = 5           # slow PIDs polled every Nth fast cycle
 MAX_ATTEMPTS = 5
 RETRY_GAP = 3.0          # spec says >= 2.6 s between init attempts
@@ -71,9 +72,7 @@ FOCUS_PIDS = {"smoke": {0x09, 0x1D}, "torque": {0x09, 0x1D},
 
 # ---- reading the maps (service 0x23, read only) -------------------------
 MEM_CHUNK = 60             # bytes per read; short replies carry up to 62
-MEM_TIMEOUT = 0.300        # a 60 byte reply takes about 65 ms on the wire
 MEM_LOW, MEM_HIGH = 0x110000, 0x13FFFF
-ENGINE_STOPPED = 100       # rpm below which the automatic read is allowed
 
 TD5_CYLINDERS = 5
 DIESEL_DENSITY = 832.0     # g/L
@@ -167,7 +166,8 @@ class TD5Comms:
         self._slow_cache = {}
         self.focus = None           # map on screen, or None
         self.maps_cb = None         # called as maps_cb(maps, message, busy)
-        self._maps_due = None       # None, "auto" or "asked"
+        self._maps_due = False      # set by request_maps()
+        self.fault = ""             # what the last failed request got back
         self._refused = False
         self.sim_maps = None        # maps for demo mode to imitate
         self._last_cb = None
@@ -183,8 +183,8 @@ class TD5Comms:
         self._stop.set()
 
     def request_maps(self):
-        """Read the three maps again, whether or not the engine is running."""
-        self._maps_due = "asked"
+        """Read the three maps. Only ever done when the user asks."""
+        self._maps_due = True
 
     def reload_sensors(self):
         """
@@ -298,8 +298,8 @@ class TD5Comms:
 
     # ---- polling --------------------------------------------------------
     def _poll_loop(self):
-        fails = 0
-        self._maps_due = "auto"     # once per connection, before live data
+        heard = time.monotonic()
+        self._maps_due = False
         while not self._stop.is_set():
             if self._maps_due:
                 self._serve_maps()
@@ -307,13 +307,14 @@ class TD5Comms:
             if data:
                 self._stamp_rate(data)
                 self._data_cb(data)
-                fails = 0
+                heard = time.monotonic()
                 self._cycle += 1
             else:
-                fails += 1
-                if fails > 10:
-                    print("[comms] too many failures - reconnecting")
+                if time.monotonic() - heard > LINK_LOST:
+                    print("[comms] link lost, reconnecting. Last fault: %s"
+                          % (self.fault or "none"))
                     return
+                self._sleep(0.1)
 
     # ---- maps -----------------------------------------------------------
     def _tell(self, maps, message, busy=False):
@@ -323,12 +324,7 @@ class TD5Comms:
 
     def _serve_maps(self):
         """Read all three maps, or none: a part set is never handed over."""
-        asked, self._maps_due = self._maps_due == "asked", None
-        if not asked:
-            resp = self._get(_request_for(0x09))
-            if not resp or (resp[3] << 8 | resp[4]) >= ENGINE_STOPPED:
-                self._tell(None, "Engine running, so maps were not read")
-                return
+        self._maps_due = False
         maps = {}
         kind = ""
         try:
@@ -357,14 +353,16 @@ class TD5Comms:
             for _ in range(3):
                 if self._stop.is_set():
                     raise MapError("stopped")
-                resp = self._get(pid, MEM_TIMEOUT)
-                if resp and len(resp) == n + 3 and resp[1] == 0x63:
+                resp = self._get(pid)
+                # the length is one byte, or 00 and then the length
+                at = 2 if resp and resp[0] else 3
+                if resp and len(resp) == at + n + 1 and resp[at - 1] == 0x63:
                     break
                 if self._refused:
                     raise MapError("refused by ECU")
             else:
                 raise MapError("no reply")
-            out += resp[2:-1]
+            out += resp[at:-1]
         return bytes(out)
 
     def _poll_once(self):
@@ -458,25 +456,72 @@ class TD5Comms:
                 out["lambda"] = round(min(15.0, air / inj / STOICH_AFR), 2)
 
     # ---- transaction ----------------------------------------------------
-    def _get(self, pid, timeout=None):
+    def _get(self, pid):
         req = bytearray(pid.request)
         req[-1] = _checksum(req)
         if pid is not INIT_FRAME:
             self._sleep(PID_GAP)
+        # Anything still waiting belongs to an earlier request. Left there it
+        # would shift this reply and every one after it, for good.
+        self._uart.purge_rx_buffer()
         self._uart.write_data(req)
-        raw = self._read(pid.response_len + len(req), timeout)
+        raw = self._read_frame(len(req), pid.response_len)
         resp = raw[len(req):]          # strip the ECU's echo of our request
         self._refused = len(resp) > 2 and resp[1] == 0x7F
         if len(resp) > 1 and resp[-1] == _checksum(resp) and resp[1] != 0x7F:
             return resp
+        self._note_fault(req, raw, resp)
         return None
 
-    def _read(self, size, timeout=None):
+    def _note_fault(self, req, raw, resp):
+        """Keep, and log once, what came back in place of a good reply."""
+        sent = " ".join("%02X" % b for b in req)
+        got = " ".join("%02X" % b for b in resp)
+        if self._refused:
+            text = "%s refused: %s" % (sent, got)
+        elif resp:
+            text = "%s bad reply: %s" % (sent, got)
+        elif raw:
+            text = "%s no reply" % sent
+        else:
+            text = "%s silence, not even an echo" % sent
+        if text != self.fault:
+            print("[comms] %s" % text)
+        self.fault = text
+
+    def _read_frame(self, skip, expected):
+        """
+        Our echo (skip bytes), then one whole reply. The reply says how long
+        it is, so one longer or shorter than expected cannot upset the next.
+        """
+        buf = bytearray()
+        start = time.monotonic()
+        while True:
+            want = skip + 1
+            if len(buf) > skip:
+                size = buf[skip]
+                if size == 0:
+                    want = skip + 2
+                    if len(buf) > skip + 1:
+                        want = skip + buf[skip + 1] + 3
+                elif size < 0x40:
+                    want = skip + size + 2
+                else:
+                    want = skip + expected
+                if len(buf) >= want:
+                    return buf
+            buf += self._uart.read_data(want - len(buf))
+            if time.monotonic() - start > READ_TIMEOUT:
+                return buf
+            time.sleep(0.002)
+
+    def _read(self, size):
+        """Plain read of size bytes. Used by ecu-test.py."""
         buf = bytearray()
         start = time.monotonic()
         while len(buf) < size:
             buf += self._uart.read_data(size - len(buf))
-            if time.monotonic() - start > (timeout or READ_TIMEOUT):
+            if time.monotonic() - start > READ_TIMEOUT:
                 break
             time.sleep(0.002)
         return buf
@@ -499,7 +544,7 @@ class TD5Comms:
         maps = load_active()[1]
         while not self._stop.is_set():
             if self._maps_due:
-                self._maps_due = None
+                self._maps_due = False
                 self._tell(None, "Connect to the ECU first")
             t = time.monotonic() - t0
             # slow sweep that dwells at both ends so the redline flash shows

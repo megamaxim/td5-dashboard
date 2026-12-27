@@ -14,22 +14,19 @@ of the map in control lights up in its own colour, whichever one is on screen.
 
 ## Using it
 
-1. **Ignition on, engine off.** When the dashboard connects it reads the three maps from
-   the ECU, which should take a few seconds, and opens **Map templates**.
-2. Press **Save as template** and give it a name. The live map page opens.
-3. Start the engine and drive. The lit cells follow the engine.
-4. After about 20 readings each map shows **Map matches ECU** or **Map does not
+1. **Ignition on, engine off.** Wait for TD5 ECU CONNECTED and steady live data.
+2. Press **PAGE** to reach the map page, then **TEMPLATE**, then **Read from ECU**. Live
+   data pauses for a few seconds.
+3. Press **Save as template** and give it a name. The live map page opens.
+4. Start the engine and drive. The lit cells follow the engine.
+5. After about 20 readings each map shows **Map matches ECU** or **Map does not
    match**. This compares what the map gives with what the ECU reports. Judge it at
    steady revs and pedal, because the inputs are read a moment apart. The driver map
    is only checked with the pedal pressed.
 
-On later starts the maps are read again and compared with your templates. If they are
-the same as one of them it is used without asking. If not, for example after a remap,
-you are asked to save the new ones. An old template is never replaced.
-
-If the engine is already running when it connects, nothing is read and the template last
-used is shown. You can read at any time with **TEMPLATE**, then **Read from ECU**; live
-data pauses while it does.
+The maps are only read when you press the button. The template last used is loaded on
+every start. After a remap, read again and save a new template; an old one is never
+replaced. If what was read is the same as a saved template, that one is used.
 
 Templates are files in `map_templates/`, which git ignores. Delete a file to remove one.
 

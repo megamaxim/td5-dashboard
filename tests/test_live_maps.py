@@ -152,10 +152,12 @@ class Maps(unittest.TestCase):
 
 class FakeCable:
     """Echoes each request, then replies as the ECU does."""
-    def __init__(self, maps=None, rpm=0x0899, refuse=False, drop=0):
+    def __init__(self, maps=None, rpm=0x0899, refuse=False, drop=0,
+                 longform=False):
         self.asked, self.buf = [], bytearray()
         self.memory = {}
         self.rpm, self.refuse, self.drop = rpm, refuse, drop
+        self.longform = longform
         for kind, m in (maps or {}).items():
             for i, b in enumerate(to_bytes(m)):
                 self.memory[ADDRESSES[kind] + i] = b
@@ -167,6 +169,8 @@ class FakeCable:
             body = [0x03, 0x7F, 0x23, 0x12] if self.refuse else \
                 [req[5] + 1, 0x63] + [self.memory.get(at + i, 0xFF)
                                       for i in range(req[5])]
+            if self.longform and not self.refuse:
+                body = [0x00] + body
         elif req[2] == 0x09:
             body = [0x04, 0x61, 0x09, self.rpm >> 8, self.rpm & 0xFF]
         elif req[2] == 0x1D:
@@ -179,6 +183,9 @@ class FakeCable:
             self.drop -= 1
             reply = reply[:4]
         self.buf = bytearray(req) + reply
+
+    def purge_rx_buffer(self):
+        self.buf = bytearray()
 
     def read_data(self, n):
         out, self.buf = self.buf[:n], self.buf[n:]
@@ -231,15 +238,63 @@ class Polling(unittest.TestCase):
         self.assertEqual({service for service, _ in self.c._uart.asked}, {0x21})
 
 
+class StickyCable(FakeCable):
+    """Like the real one: unread bytes stay, and replies can be the wrong size."""
+    def __init__(self, extra=None, **kw):
+        super().__init__(**kw)
+        self.extra = extra or {}
+
+    def write_data(self, req):
+        left = self.buf
+        super().write_data(req)
+        more = self.extra.get(req[2], 0)
+        if more:
+            body = self.buf[len(req):-1] + bytearray(more)
+            body[0] += more
+            self.buf = self.buf[:len(req)] + body + bytearray([sum(body) % 256])
+        self.buf = left + self.buf
+
+
+class OddReplies(unittest.TestCase):
+    def poll(self, cable, n=6):
+        c = td5_comms.TD5Comms(lambda d: None, lambda s: None)
+        c.pid_groups = group_by_pid(sensors_with(""))
+        c._uart = cable
+        rows = []
+        for _ in range(n):
+            rows.append(c._poll_once())
+            c._cycle += 1
+        return c, rows
+
+    def test_a_longer_or_shorter_reply_does_not_break_the_rest(self):
+        for extra in ({0x1B: 2}, {0x1B: -2}, {0x10: 4, 0x23: 2}):
+            c, rows = self.poll(StickyCable(extra))
+            self.assertTrue(all(r and abs(r["inj_qty"] - 29.10) < 0.01 and
+                                r["rpm"] == 0x0899 for r in rows), extra)
+
+    def test_leftover_bytes_are_dropped(self):
+        cable = StickyCable()
+        cable.buf = bytearray(b"\x0c\x80\x55")
+        _, rows = self.poll(cable, 2)
+        self.assertTrue(all(r["rpm"] == 0x0899 for r in rows))
+
+    def test_fault_says_what_happened(self):
+        c, _ = self.poll(FakeCable(), 1)
+        self.assertEqual(c.fault, "")
+        c._uart.refuse = True
+        c._get(td5_comms.memory_request(0x13CCD6, 4))
+        self.assertIn("refused: 03 7F 23 12", c.fault)
+
+
 class ReadingMaps(unittest.TestCase):
-    def read(self, cable, how="asked"):
+    def read(self, cable):
         c = td5_comms.TD5Comms(lambda d: None, lambda s: None)
         c._uart, got = cable, []
         c.maps_cb = lambda maps, message, busy: got.append((maps, message, busy))
-        c._maps_due = how
+        c.request_maps()
         c._serve_maps()
         self.assertFalse(got[-1][2])                  # always says it has finished
-        self.assertIsNone(c._maps_due)
+        self.assertFalse(c._maps_due)
         return got[-1][:2]
 
     def test_request_matches_the_captured_one(self):
@@ -248,16 +303,20 @@ class ReadingMaps(unittest.TestCase):
 
     def test_reads_all_three(self):
         cable = FakeCable(demo_maps(), rpm=0)
-        maps, message = self.read(cable, "auto")
+        maps, message = self.read(cable)
         self.assertTrue(same_maps(maps, demo_maps()), message)
-        self.assertEqual({s for s, _ in cable.asked}, {0x21, 0x23})
+        self.assertEqual({s for s, _ in cable.asked}, {0x23})
 
-    def test_automatic_read_waits_for_a_stopped_engine(self):
-        cable = FakeCable(demo_maps(), rpm=800)
-        maps, message = self.read(cable, "auto")
-        self.assertIsNone(maps)
+    def test_never_read_without_being_asked(self):
+        cable = FakeCable(demo_maps())
+        c = td5_comms.TD5Comms(lambda d: c.stop(), lambda s: None)
+        c._uart = cable
+        c._poll_loop()
         self.assertNotIn(0x23, {s for s, _ in cable.asked})
-        self.assertIsNotNone(self.read(cable, "asked")[0])
+
+    def test_long_length_form(self):
+        maps, message = self.read(FakeCable(demo_maps(), longform=True))
+        self.assertTrue(maps and same_maps(maps, demo_maps()), message)
 
     def test_garbled_replies_are_read_again(self):
         self.assertIsNotNone(self.read(FakeCable(demo_maps(), drop=2))[0])
