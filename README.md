@@ -210,7 +210,33 @@ Formulas are checked before they are saved. Anything that is not arithmetic on
 
 ---
 
-## Adding a second WiFi network
+## WiFi from the touchscreen
+
+**POWER → WiFi / Network** opens the network panel. It shows the current SSID,
+signal strength and — the part that matters — the exact `ssh user@address`
+line for reaching the Pi.
+
+That address is the point of the whole panel. On a phone hotspot the Pi gets
+whatever the phone hands out, and without a keyboard attached there is no
+other way to find it.
+
+Tap a network to join it. A saved one connects straight away; a new one asks
+for the password on a keyboard with shift and a symbols layer, because WPA
+keys are not lowercase words. **Rescan** looks again.
+
+This solves a chicken-and-egg problem: somewhere new, you need SSH to add a
+network but cannot SSH until the Pi is on one. The screen is the only way in.
+
+Changing networks needs root, so the installer adds a sudoers rule scoped to
+the `nmcli` binary alone. On an existing install, grant it with:
+
+```bash
+bash setup-network-ui.sh
+```
+
+---
+
+## Adding a WiFi network over SSH
 
 Bookworm uses NetworkManager, so the Pi can hold several networks and connect
 to whichever is in range.
@@ -320,7 +346,9 @@ findmnt /media/td5usb
 | `fb_output.py` | framebuffer output path |
 | `touch_input.py` | reads the touchscreen from /dev/input |
 | `touch-test.py` | touch checker and orientation helper |
-| `add-wifi.sh` | add or manage WiFi networks |
+| `network.py` | WiFi control through NetworkManager |
+| `add-wifi.sh` | add or manage WiFi networks over SSH |
+| `setup-network-ui.sh` | grant the dashboard permission to change WiFi |
 | `mount-usb.sh` | mount a stick by hand |
 | `fix-display.sh` | reinstall just the service unit |
 | `csv_logger.py` | USB stick logging |

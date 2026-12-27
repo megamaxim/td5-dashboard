@@ -10,6 +10,7 @@ At maximum RPM the band segments and the lights flash in their own
 zone colours (green stays green, amber stays amber, red stays red).
 """
 
+import getpass
 import math
 import os
 from datetime import datetime
@@ -22,6 +23,7 @@ from enum import Enum, auto
 import pygame
 
 from csv_logger import CSVLogger, list_drives, safe_filename
+import network
 from sensor_config import load_sensors, save_formula
 from td5_comms import ConnectionState, TD5Comms, detect_devices
 
@@ -124,6 +126,7 @@ class Modal(Enum):
     DRIVE = auto()
     KEYBOARD = auto()
     FORMULA = auto()
+    NETWORK = auto()
 
 
 class _NullLogger:
@@ -211,6 +214,18 @@ class Dashboard:
         self.chosen_drive = None
         self.kb_text = ""
         self.kb_rects = {}
+        self.kb_layer = "lower"
+        self.kb_mode = "filename"      # filename | wifi
+        self.kb_mask = False
+        self.kb_title = ""
+
+        # network panel
+        self.net_status = {}
+        self.net_list = []
+        self.net_rects = []
+        self.net_msg = ""
+        self.net_busy = ""
+        self.wifi_target = None
 
         # formula editor
         self.edit_sensor = None
@@ -497,6 +512,20 @@ class Dashboard:
                     return
             return
 
+        if self.modal is Modal.NETWORK:
+            for entry, rect in self.net_rects:
+                if rect.collidepoint(pos):
+                    self._network_pick(entry)
+                    return
+            for name, rect in self.modal_rects.items():
+                if rect and rect.collidepoint(pos):
+                    if name == "rescan":
+                        self._refresh_network(rescan=True)
+                    else:
+                        self._modal_action(name)
+                    return
+            return
+
         if self.modal is Modal.FORMULA:
             for key, rect in self.edit_rects.items():
                 if rect.collidepoint(pos):
@@ -543,26 +572,104 @@ class Dashboard:
         self.modal = Modal.DRIVE
         self.modal_rects = {}
 
+    def _open_keyboard(self, mode, title, text="", mask=False):
+        self.kb_mode = mode
+        self.kb_title = title
+        self.kb_text = text
+        self.kb_mask = mask
+        self.kb_layer = "lower"
+        self.modal = Modal.KEYBOARD
+
     def _keyboard_key(self, key):
         if key == "__cancel__":
-            self.modal = Modal.NONE
+            self.modal = Modal.NETWORK if self.kb_mode == "wifi" else Modal.NONE
             self.kb_text = ""
         elif key == "__back__":
             self.kb_text = self.kb_text[:-1]
         elif key == "__clear__":
             self.kb_text = ""
         elif key == "__space__":
-            if len(self.kb_text) < 40:
+            if len(self.kb_text) < 63:
                 self.kb_text += " "
+        elif key == "__shift__":
+            self.kb_layer = "lower" if self.kb_layer == "upper" else "upper"
+        elif key == "__sym__":
+            self.kb_layer = "lower" if self.kb_layer == "sym" else "sym"
         elif key == "__ok__":
+            self._keyboard_commit()
+        elif len(self.kb_text) < 63:
+            self.kb_text += key
+            if self.kb_layer == "upper":     # one capital, as a phone does
+                self.kb_layer = "lower"
+
+    def _keyboard_commit(self):
+        if self.kb_mode == "wifi":
+            ssid, password = self.wifi_target, self.kb_text
+            self.kb_text = ""
+            self.modal = Modal.NETWORK
+            self.net_busy = "Joining %s ..." % ssid
+            self.net_msg = ""
+
+            def join():
+                ok, msg = network.connect_new(ssid, password)
+                self.net_busy = ""
+                self.net_msg = ("Connected to %s" % ssid) if ok else msg
+                self._refresh_network()
+
+            threading.Thread(target=join, daemon=True).start()
+        else:
             if self.chosen_drive:
-                ok = self.logger.start(self.chosen_drive["path"], self.kb_text)
-                if not ok:
+                if not self.logger.start(self.chosen_drive["path"], self.kb_text):
                     print("[dash] could not start recording")
             self.modal = Modal.NONE
             self.kb_text = ""
-        elif len(self.kb_text) < 40:
-            self.kb_text += key
+
+    # ---- network ---------------------------------------------------------
+    def _open_network(self):
+        self.modal = Modal.NETWORK
+        self.modal_rects = {}
+        self.net_msg = ""
+        self._refresh_network(rescan=True)
+
+    def _refresh_network(self, rescan=False):
+        """Read status and scan, off the render thread so the UI keeps moving."""
+        if rescan:
+            self.net_busy = "Scanning ..."
+
+        def work():
+            try:
+                self.net_status = network.status()
+                self.net_list = network.scan(rescan=rescan)
+            except Exception as exc:
+                self.net_msg = str(exc)[:80]
+            finally:
+                self.net_busy = ""
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _network_pick(self, entry):
+        """Tapping a network: join a saved one directly, else ask for a key."""
+        if entry["active"]:
+            return
+        if entry["saved"]:
+            ssid = entry["ssid"]
+            self.net_busy = "Connecting to %s ..." % ssid
+            self.net_msg = ""
+
+            def go():
+                ok, msg = network.connect_saved(ssid)
+                self.net_busy = ""
+                self.net_msg = ("Connected to %s" % ssid) if ok else msg
+                self._refresh_network()
+
+            threading.Thread(target=go, daemon=True).start()
+        elif entry["secure"]:
+            self.wifi_target = entry["ssid"]
+            self._open_keyboard("wifi", "Password for %s" % entry["ssid"],
+                                mask=True)
+        else:
+            self.wifi_target = entry["ssid"]
+            self._keyboard_commit()
 
     def _edit_formula(self, name):
         """Open the scaling editor for one sensor."""
@@ -620,6 +727,8 @@ class Dashboard:
     def _modal_action(self, name):
         if name == "cancel":
             self.modal = Modal.NONE
+        elif name == "network":
+            self._open_network()
         elif name == "close":
             self._quit()
         elif name == "shutdown":
@@ -942,6 +1051,8 @@ class Dashboard:
             self._modal_power(sc)
         elif self.modal is Modal.FORMULA:
             self._modal_formula(sc, self._last_data)
+        elif self.modal is Modal.NETWORK:
+            self._modal_network(sc)
         elif self.modal is Modal.DRIVE:
             self._modal_drive(sc)
         elif self.modal is Modal.KEYBOARD:
@@ -956,7 +1067,7 @@ class Dashboard:
                        rect.y + (rect.h - surf.get_height()) // 2))
 
     def _modal_power(self, sc):
-        mw, mh = 380, 206
+        mw, mh = 380, 256
         mx, my = (W - mw) // 2, (H - mh) // 2
         pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
@@ -966,11 +1077,14 @@ class Dashboard:
 
         r_close = pygame.Rect(mx + 18, my + 66, 160, 46)
         r_shut = pygame.Rect(mx + mw - 178, my + 66, 160, 46)
-        r_cancel = pygame.Rect(mx + 18, my + 124, mw - 36, 38)
+        r_net = pygame.Rect(mx + 18, my + 120, mw - 36, 44)
+        r_cancel = pygame.Rect(mx + 18, my + 170, mw - 36, 38)
         self._button(sc, r_close, (112, 56, 0), "Close App")
         self._button(sc, r_shut, (120, 0, 16), "Shutdown Pi")
+        self._button(sc, r_net, (0, 60, 130), "WiFi / Network")
         self._button(sc, r_cancel, DARK, "Cancel", DIM)
-        self.modal_rects = {"close": r_close, "shutdown": r_shut, "cancel": r_cancel}
+        self.modal_rects = {"close": r_close, "shutdown": r_shut,
+                            "network": r_net, "cancel": r_cancel}
 
     # ---- scaling editor -------------------------------------------------
     EDIT_KEYS = [
@@ -1059,6 +1173,102 @@ class Dashboard:
                 self.edit_rects[key] = rect
                 kx += kw + gap
 
+    # ---- network panel ---------------------------------------------------
+    def _modal_network(self, sc):
+        mw, mh = 720, 500
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+
+        head = self.f_mh.render("Network", True, WHITE)
+        sc.blit(head, (mx + 20, my + 12))
+
+        # ---- what we are on, and crucially the address to SSH to ----
+        st = self.net_status or {}
+        panel = pygame.Rect(mx + 18, my + 48, mw - 36, 74)
+        pygame.draw.rect(sc, (8, 14, 26), panel, border_radius=7)
+        pygame.draw.rect(sc, (0, 72, 140), panel, 1, border_radius=7)
+
+        connected = bool(st.get("ssid"))
+        dot = OK_C if connected else ERR_C
+        pygame.draw.circle(sc, dot, (panel.x + 22, panel.y + 24), 7)
+
+        ssid_txt = st.get("ssid") or "not connected"
+        sig = st.get("signal")
+        if connected and sig is not None:
+            ssid_txt += "   %d%%" % sig
+        sc.blit(self.f_mb.render(ssid_txt[:40], True, WHITE),
+                (panel.x + 40, panel.y + 12))
+
+        ip = st.get("ip")
+        if ip:
+            ip_s = self.f_mb.render("ssh %s@%s" % (getpass.getuser(), ip),
+                                    True, CYAN)
+        else:
+            ip_s = self.f_small.render("no address", True, DIM)
+        sc.blit(ip_s, (panel.x + 40, panel.y + 44))
+
+        # ---- networks in range ----
+        self.net_rects = []
+        list_top = my + 134
+        row_h = 48
+        visible = 5
+
+        if self.net_busy:
+            sc.blit(self.f_mb.render(self.net_busy, True, WARN_C),
+                    (mx + 24, list_top + 10))
+        elif not self.net_list:
+            sc.blit(self.f_small.render("no networks found", True, DIM),
+                    (mx + 24, list_top + 10))
+        else:
+            for i, entry in enumerate(self.net_list[:visible]):
+                ry = list_top + i * (row_h + 4)
+                rect = pygame.Rect(mx + 18, ry, mw - 36, row_h)
+                active = entry["active"]
+                pygame.draw.rect(sc, (10, 30, 20) if active else (20, 20, 34),
+                                 rect, border_radius=6)
+                pygame.draw.rect(sc, OK_C if active else (56, 56, 84),
+                                 rect, 1, border_radius=6)
+
+                # signal strength as four bars
+                bx, by = rect.x + 14, rect.centery + 8
+                bars = max(1, min(4, entry["signal"] // 25 + 1))
+                for b in range(4):
+                    h = 4 + b * 4
+                    col = (WHITE if b < bars else (46, 46, 70))
+                    pygame.draw.rect(sc, col, (bx + b * 6, by - h, 4, h))
+
+                name = entry["ssid"]
+                if len(name) > 28:
+                    name = name[:26] + ".."
+                sc.blit(self.f_mb.render(name, True, WHITE), (rect.x + 50, rect.y + 8))
+
+                tags = []
+                if entry["saved"]:
+                    tags.append("saved")
+                if not entry["secure"]:
+                    tags.append("open")
+                if active:
+                    tags.append("connected")
+                if tags:
+                    sc.blit(self.f_small.render("  ".join(tags), True,
+                                                OK_C if active else DIM),
+                            (rect.right - 170, rect.y + 16))
+                self.net_rects.append((entry, rect))
+
+        if self.net_msg:
+            col = OK_C if self.net_msg.lower().startswith("connected") else ERR_C
+            sc.blit(self.f_small.render(self.net_msg[:76], True, col),
+                    (mx + 22, my + mh - 84))
+
+        bw, bh = 212, 44
+        by = my + mh - 58
+        r_scan = pygame.Rect(mx + 18, by, bw, bh)
+        r_close = pygame.Rect(mx + mw - 18 - bw, by, bw, bh)
+        self._button(sc, r_scan, (0, 52, 124), "Rescan")
+        self._button(sc, r_close, DARK, "Close", DIM)
+        self.modal_rects = {"rescan": r_scan, "cancel": r_close}
+
     # ---- drive picker ---------------------------------------------------
     def _modal_drive(self, sc):
         mw, mh = 620, 400
@@ -1104,12 +1314,11 @@ class Dashboard:
         self.modal_rects = {"cancel": cancel}
 
     # ---- on-screen keyboard ---------------------------------------------
-    KB_ROWS = [
-        "1234567890",
-        "qwertyuiop",
-        "asdfghjkl_",
-        "zxcvbnm-.",
-    ]
+    KB_LAYERS = {
+        "lower": ["1234567890", "qwertyuiop", "asdfghjkl_", "zxcvbnm-."],
+        "upper": ["1234567890", "QWERTYUIOP", "ASDFGHJKL_", "ZXCVBNM-."],
+        "sym":   ["1234567890", "!@#$%^&*()", "-_=+[]{};:", "'\"\\|~`,.?/"],
+    }
 
     def _modal_keyboard(self, sc):
         mw, mh = 980, 470
@@ -1118,27 +1327,35 @@ class Dashboard:
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
 
         where = self.chosen_drive["label"] if self.chosen_drive else ""
-        title = self.f_small.render("File name  —  saving to %s" % where, True, DIM)
-        sc.blit(title, (mx + 20, my + 12))
+        title = self.kb_title or ("File name  -  saving to %s" % where)
+        sc.blit(self.f_small.render(title, True, DIM), (mx + 20, my + 12))
 
         # text field
         field = pygame.Rect(mx + 20, my + 34, mw - 40, 50)
         pygame.draw.rect(sc, (6, 6, 14), field, border_radius=6)
         pygame.draw.rect(sc, (0, 96, 180), field, 2, border_radius=6)
-        shown = safe_filename(self.kb_text) if self.kb_text else "(default name)"
-        txt = self.f_mb.render(shown, True, WHITE if self.kb_text else DIM)
+        if self.kb_mask:
+            shown = "*" * len(self.kb_text)
+            hint = "(password)"
+        elif self.kb_mode == "filename":
+            shown = safe_filename(self.kb_text) if self.kb_text else ""
+            hint = "(default name)"
+        else:
+            shown, hint = self.kb_text, ""
+        txt = self.f_mb.render(shown or hint, True, WHITE if shown else DIM)
         sc.blit(txt, (field.x + 14, field.y + (field.h - txt.get_height()) // 2))
         # caret
-        if self.kb_text and math.sin(time.monotonic() * 5) > 0:
-            caret_x = field.x + 14 + self.f_mb.size(self.kb_text)[0] + 2
+        if shown and math.sin(time.monotonic() * 5) > 0:
+            caret_x = field.x + 14 + self.f_mb.size(shown)[0] + 2
             pygame.draw.line(sc, WHITE, (caret_x, field.y + 10),
                              (caret_x, field.y + field.h - 10), 2)
 
         self.kb_rects = {}
-        kw, kh, gap = 88, 58, 7
-        start_y = my + 100
+        kw, kh, gap = 88, 56, 7
+        start_y = my + 98
 
-        for r, row in enumerate(self.KB_ROWS):
+        rows = self.KB_LAYERS[self.kb_layer]
+        for r, row in enumerate(rows):
             row_w = len(row) * kw + (len(row) - 1) * gap
             kx = mx + (mw - row_w) // 2
             ky = start_y + r * (kh + gap)
@@ -1153,13 +1370,20 @@ class Dashboard:
                 kx += kw + gap
 
         # action row
-        ay = start_y + len(self.KB_ROWS) * (kh + gap)
+        ay = start_y + len(rows) * (kh + gap)
+        shift_on = self.kb_layer == "upper"
+        sym_on = self.kb_layer == "sym"
         actions = [
-            ("__space__", "space", 300, (30, 32, 50), WHITE),
-            ("__back__", "back", 150, (52, 38, 20), WHITE),
-            ("__clear__", "clear", 150, (52, 38, 20), WHITE),
-            ("__cancel__", "cancel", 150, (48, 24, 28), (220, 150, 160)),
-            ("__ok__", "START", 180, (0, 110, 50), WHITE),
+            ("__shift__", "SHIFT", 112,
+             (0, 86, 150) if shift_on else (30, 32, 50), WHITE),
+            ("__sym__", "abc" if sym_on else "!#1", 100,
+             (0, 86, 150) if sym_on else (30, 32, 50), WHITE),
+            ("__space__", "space", 206, (30, 32, 50), WHITE),
+            ("__back__", "back", 112, (52, 38, 20), WHITE),
+            ("__clear__", "clear", 112, (52, 38, 20), WHITE),
+            ("__cancel__", "cancel", 112, (48, 24, 28), (220, 150, 160)),
+            ("__ok__", "JOIN" if self.kb_mode == "wifi" else "START", 134,
+             (0, 110, 50), WHITE),
         ]
         total = sum(a[2] for a in actions) + gap * (len(actions) - 1)
         ax = mx + (mw - total) // 2

@@ -147,6 +147,15 @@ else
   echo "      tty1 login prompt already disabled"
 fi
 
+# ---- 6c. network control from the touchscreen ---------------------------
+# Joining a WiFi network needs root. Scoped to the nmcli binary only, so
+# this grants nothing else.
+echo
+echo "[6c] allowing WiFi changes from the dashboard"
+echo "$APP_USER ALL=(ALL) NOPASSWD: /usr/bin/nmcli" \
+  | sudo tee /etc/sudoers.d/td5-nmcli >/dev/null
+sudo chmod 440 /etc/sudoers.d/td5-nmcli
+
 # ---- 7. service ---------------------------------------------------------
 echo
 echo "[7/7] installing the systemd service"
