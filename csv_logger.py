@@ -5,8 +5,9 @@ Recording is started and stopped from the dashboard's RECORD button
 rather than happening automatically, so you choose where the file goes
 and what it is called.
 
-Each row carries the timestamp, elapsed seconds, every scaled value,
-every raw integer and the derived figures. The file is flushed after
+The first column, time_s, is a stopwatch: seconds since RECORD was pressed,
+with no date or clock time. Then come every scaled value, every raw integer
+and the derived figures. The file is flushed after
 every write, so pulling the stick or losing power costs at most one row.
 """
 
@@ -115,6 +116,7 @@ class CSVLogger:
         self._names = list(sensor_names)
         self._extra = list(extra_names)
         self._lock = threading.Lock()
+        self._io = threading.RLock()    # the file, shared by UI and worker
         self._pending = None
 
         self._fh = None
@@ -169,7 +171,7 @@ class CSVLogger:
         try:
             fh = open(path, "w", newline="", buffering=1)
             writer = csv.writer(fh)
-            writer.writerow(["timestamp", "elapsed_s"]
+            writer.writerow(["time_s"]
                             + self._names
                             + [n + "_raw" for n in self._names]
                             + self._extra)
@@ -179,27 +181,29 @@ class CSVLogger:
             print("[csv] cannot start: %s" % exc)
             return False
 
-        self._fh = fh
-        self._writer = writer
-        self._path = path
-        self._rows = 0
-        self._t0 = time.monotonic()
+        with self._io:
+            self._writer = writer
+            self._path = path
+            self._rows = 0
+            self._t0 = time.monotonic()     # the stopwatch starts here
+            self._fh = fh
         print("[csv] recording to %s" % path)
         return True
 
     def stop(self):
         """Finish the current recording. Safe to call when not recording."""
-        if self._fh is None:
-            return
-        try:
-            self._fh.flush()
-            os.fsync(self._fh.fileno())
-            self._fh.close()
-            print("[csv] saved %s (%d rows)" % (self._path, self._rows))
-        except OSError as exc:
-            print("[csv] error closing: %s" % exc)
-        self._fh = None
-        self._writer = None
+        with self._io:
+            if self._fh is None:
+                return
+            try:
+                self._fh.flush()
+                os.fsync(self._fh.fileno())
+                self._fh.close()
+                print("[csv] saved %s (%d rows)" % (self._path, self._rows))
+            except OSError as exc:
+                print("[csv] error closing: %s" % exc)
+            self._fh = None
+            self._writer = None
 
     def shutdown(self):
         self._stop.set()
@@ -224,9 +228,13 @@ class CSVLogger:
             time.sleep(0.05)
 
     def _write(self, data):
+        with self._io:
+            if self._fh is not None:        # may have been stopped just now
+                self._write_row(data)
+
+    def _write_row(self, data):
         try:
-            row = ([datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                    round(time.monotonic() - self._t0, 3)]
+            row = (["%.3f" % (time.monotonic() - self._t0)]
                    + [data.get(n, "") for n in self._names]
                    + [data.get(n + "_raw", "") for n in self._names]
                    + [data.get(n, "") for n in self._extra])

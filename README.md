@@ -327,7 +327,8 @@ leave it off.
 
 ## CSV logging
 
-Every row carries the timestamp, elapsed seconds, each scaled value, each raw
+Every row starts with `time_s`, a stopwatch: seconds since you pressed RECORD, with
+no date or clock time. Then come each scaled value, each raw
 integer, and the derived boost / fuel flow / economy / AFR / lambda / limiter
 figures. One row
 every 0.5 s. The file is flushed after each write, so pulling the stick or

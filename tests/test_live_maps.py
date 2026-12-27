@@ -6,15 +6,18 @@ Fuelling and map checks that need no car, cable or screen.
 The 0x1D frames are real replies from a TD5 ECU, taken from the sample
 log in hairyone/TD5Tester (Apache-2.0). The table is invented.
 """
+import csv
 import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import td5_comms
+from csv_logger import CSVLogger
 from engine_maps import (ADDRESSES, EngineMap, MapError, MatchCheck,
                          demo_maps, find_template, list_templates, load_active,
                          load_template, safe_name, same_maps, save_template)
@@ -269,6 +272,32 @@ class ReadingMaps(unittest.TestCase):
         self.assertIsNone(maps)
         self.assertIn("torque", message)
         self.assertIsNone(self.read(FakeCable(demo_maps(), drop=99))[0])
+
+
+class Stopwatch(unittest.TestCase):
+    def test_time_counts_from_zero_with_no_date(self):
+        log = CSVLogger(["rpm"], ["limiter"])
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("one", "two"):         # the second must restart at zero
+                log.update({"rpm": 900, "limiter": "IDLE"})
+                self.assertTrue(log.start(folder, name))
+                time.sleep(1.3)
+                log.stop()
+                with open(os.path.join(folder, name + ".csv")) as fh:
+                    rows = list(csv.reader(fh))
+                self.assertEqual(rows[0], ["time_s", "rpm", "rpm_raw", "limiter"])
+                times = [float(r[0]) for r in rows[1:]]
+                self.assertEqual(len(times), 3)
+                self.assertLess(times[0], 0.6)
+                self.assertEqual(times, sorted(times))
+                self.assertLess(times[-1], 1.4)
+            for _ in range(200):                # quick presses must not break it
+                log.start(folder, "quick")
+                log.stop()
+            self.assertTrue(log.start(folder, "after"))
+            time.sleep(0.7)
+            self.assertGreater(log.rows, 0)
+            log.shutdown()
 
 
 class SensorEditor(unittest.TestCase):
