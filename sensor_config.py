@@ -35,11 +35,22 @@ def ensure_config(path=CFG_PATH, template=DEFAULT_PATH):
 _SAFE = re.compile(r'^[\d\s\.\+\-\*\/\(\)\^]*(?:raw[\d\s\.\+\-\*\/\(\)\^]*)*$')
 
 
+_BIG_POWER = re.compile(r'(?:\^|\*\*)\s*(\d+)')
+
+
 def _compile(formula: str):
     """Compile an Excel-style formula into a callable f(raw) -> float."""
     expr = formula.strip()
     if not _SAFE.match(expr.replace("raw", "")):
         raise ValueError("unsafe formula: %r" % formula)
+    # '^' becomes Python's power operator, so a formula like 9^9^9 would
+    # tie the process up computing an enormous integer. Scaling never needs
+    # an exponent above a handful.
+    if expr.count("^") + expr.count("**") > 2:
+        raise ValueError("too many powers in formula")
+    for exponent in _BIG_POWER.findall(expr):
+        if int(exponent) > 8:
+            raise ValueError("exponent %s is too large" % exponent)
     code = compile(expr.replace("^", "**"), "<formula>", "eval")
 
     def run(raw):
@@ -103,6 +114,57 @@ def load_sensors(path=CFG_PATH):
             print("[sensor_config] skipping [%s]: %s" % (sec, exc))
     print("[sensor_config] loaded %d sensors" % len(out))
     return out
+
+
+def save_formula(name, formula, path=CFG_PATH):
+    """
+    Rewrite one sensor's formula in sensors.cfg, in place.
+
+    Edited line by line rather than through configparser, because
+    configparser discards the comments and the file is meant to stay
+    readable and hand-editable.
+
+    Returns (ok, message).
+    """
+    formula = (formula or "").strip() or "raw"
+    try:
+        _compile(formula)          # refuse to save something that will not run
+    except Exception as exc:
+        return False, "invalid formula: %s" % exc
+
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except OSError as exc:
+        return False, str(exc)
+
+    target = "[%s]" % name
+    in_section = False
+    written = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            if in_section and not written:
+                break                      # section ended without a formula line
+            in_section = (stripped == target)
+            continue
+        if in_section and stripped.lower().startswith("formula"):
+            lines[i] = "formula = %s\n" % formula
+            written = True
+            break
+
+    if not written:
+        return False, "no formula line found for [%s]" % name
+
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            fh.writelines(lines)
+        os.replace(tmp, path)
+    except OSError as exc:
+        return False, str(exc)
+
+    return True, "saved"
 
 
 def group_by_pid(sensors):

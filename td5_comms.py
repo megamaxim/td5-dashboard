@@ -115,6 +115,24 @@ class TD5Comms:
     def stop(self):
         self._stop.set()
 
+    def reload_sensors(self):
+        """
+        Re-read sensors.cfg and swap the definitions in, without dropping
+        the ECU connection. Called after a formula is edited on screen.
+        Rebinding the two attributes is atomic enough for the poll loop,
+        which only ever reads them.
+        """
+        try:
+            sensors = load_sensors()
+            self.sensors = sensors
+            self.pid_groups = group_by_pid(sensors)
+            self._slow_cache = {}
+            print("[comms] sensor definitions reloaded")
+            return True
+        except Exception as exc:
+            print("[comms] reload failed: %s" % exc)
+            return False
+
     @property
     def sensor_names(self):
         return [n for n, s in self.sensors.items() if s.enabled]

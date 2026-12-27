@@ -22,7 +22,7 @@ from enum import Enum, auto
 import pygame
 
 from csv_logger import CSVLogger, list_drives, safe_filename
-from sensor_config import load_sensors
+from sensor_config import load_sensors, save_formula
 from td5_comms import ConnectionState, TD5Comms, detect_devices
 
 # ---- screen -------------------------------------------------------------
@@ -123,6 +123,7 @@ class Modal(Enum):
     CONNECT = auto()
     DRIVE = auto()
     KEYBOARD = auto()
+    FORMULA = auto()
 
 
 class _NullLogger:
@@ -210,6 +211,14 @@ class Dashboard:
         self.chosen_drive = None
         self.kb_text = ""
         self.kb_rects = {}
+
+        # formula editor
+        self.edit_sensor = None
+        self.edit_text = ""
+        self.edit_rects = {}
+        self.edit_msg = ""
+        self.row_rects = []
+        self._last_data = {}
 
         self.comms = None
         self.thread = None
@@ -488,6 +497,13 @@ class Dashboard:
                     return
             return
 
+        if self.modal is Modal.FORMULA:
+            for key, rect in self.edit_rects.items():
+                if rect.collidepoint(pos):
+                    self._formula_key(key)
+                    return
+            return
+
         if self.modal != Modal.NONE:
             for name, rect in self.modal_rects.items():
                 if rect and rect.collidepoint(pos):
@@ -506,10 +522,16 @@ class Dashboard:
         elif self.r_page.collidepoint(pos):
             self._toggle_page()
         elif self.page is Page.RAW:
-            if pos[1] < H / 2:
-                self.scroll = max(0, self.scroll - 1)
-            else:
-                self.scroll += 1
+            for name, rect in self.row_rects:
+                if rect.collidepoint(pos):
+                    self._edit_formula(name)
+                    return
+            # tapping the scrollbar strip on the right scrolls
+            if pos[0] > W - 40:
+                if pos[1] < H / 2:
+                    self.scroll = max(0, self.scroll - 1)
+                else:
+                    self.scroll += 1
 
     def _record_button(self):
         """RECORD starts the drive picker; STOP ends the recording."""
@@ -541,6 +563,55 @@ class Dashboard:
             self.kb_text = ""
         elif len(self.kb_text) < 40:
             self.kb_text += key
+
+    def _edit_formula(self, name):
+        """Open the scaling editor for one sensor."""
+        sd = self.sensors.get(name)
+        if not sd:
+            return
+        self.edit_sensor = name
+        self.edit_text = sd.formula_text
+        self.edit_msg = ""
+        self.modal = Modal.FORMULA
+
+    def _formula_key(self, key):
+        if key == "__cancel__":
+            self.modal = Modal.NONE
+            self.edit_sensor = None
+        elif key == "__back__":
+            self.edit_text = self.edit_text[:-1]
+        elif key == "__clear__":
+            self.edit_text = ""
+        elif key == "__reset__":
+            self.edit_text = "raw"
+        elif key == "__save__":
+            ok, msg = save_formula(self.edit_sensor, self.edit_text)
+            if not ok:
+                self.edit_msg = msg
+                return
+            # reload here and in the comms thread so the change is live
+            self.sensors = load_sensors()
+            self.sensor_names = [n for n, sd in self.sensors.items() if sd.enabled]
+            if self.comms:
+                self.comms.reload_sensors()
+            self.modal = Modal.NONE
+            self.edit_sensor = None
+        elif len(self.edit_text) < 48:
+            self.edit_text += key
+
+    def _preview_formula(self, raw):
+        """Apply the formula being typed to a raw value, for the live preview."""
+        if raw is None:
+            return None, "no raw value yet"
+        try:
+            from sensor_config import _compile
+            fn = _compile(self.edit_text or "raw")
+        except Exception as exc:
+            return None, str(exc).replace("unsafe formula: ", "not valid: ")
+        value = fn(raw)
+        if value is None:
+            return None, "does not evaluate"
+        return value, ""
 
     def _toggle_page(self):
         self.page = Page.RAW if self.page is Page.GAUGE else Page.GAUGE
@@ -613,6 +684,7 @@ class Dashboard:
     # ---- main draw ------------------------------------------------------
     def _draw(self, data, state):
         sc = self.screen
+        self._last_data = data
         sc.fill(BG)
         if self.page is Page.GAUGE:
             self._draw_gauge_page(sc, data)
@@ -740,13 +812,14 @@ class Dashboard:
         head_h = 30
         pygame.draw.rect(sc, PANEL, (0, 0, W, head_h))
         pygame.draw.line(sc, LINE, (0, head_h), (W, head_h), 1)
-        cols = [(12, "SENSOR"), (196, "PID"), (262, "FORMULA"),
+        cols = [(12, "SENSOR"), (196, "PID"), (262, "FORMULA  (tap a row to edit)"),
                 (546, "VALUE"), (722, "RAW"), (886, "UNIT")]
         for x, title in cols:
             sc.blit(self.f_lbl.render(title, True, DIM), (x, 8))
 
         row_h = 35
         top = head_h + 2
+        self.row_rects = []
         area = STATUS_Y - top
         visible = area // row_h
         total = len(self.sensor_names)
@@ -761,6 +834,8 @@ class Dashboard:
             y = top + i * row_h
             if i % 2 == 0:
                 pygame.draw.rect(sc, PANEL, (0, y, W, row_h))
+            # the whole row is a touch target for the scaling editor
+            self.row_rects.append((name, pygame.Rect(0, y, W - 40, row_h)))
 
             value = data.get(name)
             raw = data.get(name + "_raw")
@@ -865,6 +940,8 @@ class Dashboard:
         sc.blit(shade, (0, 0))
         if self.modal is Modal.POWER:
             self._modal_power(sc)
+        elif self.modal is Modal.FORMULA:
+            self._modal_formula(sc, self._last_data)
         elif self.modal is Modal.DRIVE:
             self._modal_drive(sc)
         elif self.modal is Modal.KEYBOARD:
@@ -894,6 +971,93 @@ class Dashboard:
         self._button(sc, r_shut, (120, 0, 16), "Shutdown Pi")
         self._button(sc, r_cancel, DARK, "Cancel", DIM)
         self.modal_rects = {"close": r_close, "shutdown": r_shut, "cancel": r_cancel}
+
+    # ---- scaling editor -------------------------------------------------
+    EDIT_KEYS = [
+        ["7", "8", "9", "(", ")", "^"],
+        ["4", "5", "6", "*", "/", "raw"],
+        ["1", "2", "3", "+", "-", "__back__"],
+        ["0", ".", "__clear__", "__reset__", "__cancel__", "__save__"],
+    ]
+    EDIT_LABELS = {
+        "__back__": "back", "__clear__": "clear", "__reset__": "raw only",
+        "__cancel__": "cancel", "__save__": "SAVE",
+    }
+    EDIT_FILLS = {
+        "__back__": (52, 38, 20), "__clear__": (52, 38, 20),
+        "__reset__": (30, 36, 56), "__cancel__": (48, 24, 28),
+        "__save__": (0, 110, 50),
+    }
+
+    def _modal_formula(self, sc, data):
+        name = self.edit_sensor
+        sd = self.sensors.get(name)
+        if sd is None:
+            self.modal = Modal.NONE
+            return
+
+        mw, mh = 900, 490
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+
+        head = self.f_mh.render("Scaling  —  %s" % sd.label, True, WHITE)
+        sc.blit(head, (mx + 20, my + 12))
+        pid = self.f_small.render("PID 0x%02X   bytes %d-%d   unit %s"
+                                  % (sd.pid, sd.b0, sd.b1, sd.unit or "-"),
+                                  True, DIM)
+        sc.blit(pid, (mx + 20, my + 44))
+        pygame.draw.line(sc, LINE, (mx + 18, my + 66), (mx + mw - 18, my + 66), 1)
+
+        # formula being typed
+        field = pygame.Rect(mx + 20, my + 76, mw - 40, 46)
+        pygame.draw.rect(sc, (6, 6, 14), field, border_radius=6)
+        pygame.draw.rect(sc, (0, 96, 180), field, 2, border_radius=6)
+        shown = self.edit_text or "raw"
+        txt = self.f_mb.render(shown, True, WHITE if self.edit_text else DIM)
+        sc.blit(txt, (field.x + 12, field.y + (field.h - txt.get_height()) // 2))
+        if self.edit_text and math.sin(time.monotonic() * 5) > 0:
+            cx = field.x + 12 + self.f_mb.size(self.edit_text)[0] + 2
+            pygame.draw.line(sc, WHITE, (cx, field.y + 9),
+                             (cx, field.y + field.h - 9), 2)
+
+        # live preview against the real raw value coming off the ECU
+        raw = data.get(name + "_raw")
+        value, err = self._preview_formula(raw)
+        pv = pygame.Rect(mx + 20, my + 128, mw - 40, 40)
+        pygame.draw.rect(sc, (10, 10, 20), pv, border_radius=6)
+        if err:
+            msg = self.f_small.render(err[:70], True, ERR_C)
+            sc.blit(msg, (pv.x + 12, pv.y + 12))
+        else:
+            line = "raw %s   gives   %.3f %s" % (raw, value, sd.unit)
+            ok = self.f_mb.render(line, True, OK_C)
+            sc.blit(ok, (pv.x + 12, pv.y + (pv.h - ok.get_height()) // 2))
+
+        if self.edit_msg:
+            warn = self.f_small.render(self.edit_msg[:80], True, ERR_C)
+            sc.blit(warn, (mx + 22, my + 172))
+
+        # keypad
+        self.edit_rects = {}
+        kw, kh, gap = 134, 58, 8
+        start_y = my + 196
+        for r, row in enumerate(self.EDIT_KEYS):
+            row_w = len(row) * kw + (len(row) - 1) * gap
+            kx = mx + (mw - row_w) // 2
+            ky = start_y + r * (kh + gap)
+            for key in row:
+                rect = pygame.Rect(kx, ky, kw, kh)
+                fill = self.EDIT_FILLS.get(key, (30, 32, 50))
+                pygame.draw.rect(sc, fill, rect, border_radius=6)
+                pygame.draw.rect(sc, (62, 64, 92), rect, 1, border_radius=6)
+                label = self.EDIT_LABELS.get(key, key)
+                font = self.f_mh if len(label) <= 3 else self.f_mb
+                glyph = font.render(label, True, WHITE)
+                sc.blit(glyph, (rect.centerx - glyph.get_width() // 2,
+                                rect.centery - glyph.get_height() // 2))
+                self.edit_rects[key] = rect
+                kx += kw + gap
 
     # ---- drive picker ---------------------------------------------------
     def _modal_drive(self, sc):

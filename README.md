@@ -190,6 +190,45 @@ works, so you can switch to a real ECU without restarting.
 
 ---
 
+## Editing the scaling on screen
+
+Switch to the raw page with **PAGE** and tap any sensor row. The scaling
+editor opens with that sensor's formula, a keypad of the characters a formula
+can contain, and a live preview showing what the current raw value from the
+ECU becomes under the formula you are typing.
+
+That preview is the point: you can see `raw 2962 gives 23.000 C` before
+committing to anything, rather than saving and hoping.
+
+**SAVE** writes the formula into `sensors.cfg`, keeping the file's comments,
+and reloads it into the running dashboard and the ECU polling thread without
+dropping the connection. **raw only** resets the sensor to unscaled, which is
+where you start a calibration run.
+
+Formulas are checked before they are saved. Anything that is not arithmetic on
+`raw` is refused, as is an exponent large enough to lock up the display.
+
+---
+
+## Adding a second WiFi network
+
+Bookworm uses NetworkManager, so the Pi can hold several networks and connect
+to whichever is in range.
+
+```bash
+bash add-wifi.sh                      # list saved networks
+bash add-wifi.sh scan                 # show what is in range
+bash add-wifi.sh "HomeWiFi" "pass"    # add one
+bash add-wifi.sh "Phone" "pass" 50    # add with a priority
+bash add-wifi.sh forget "OldWiFi"     # remove one
+```
+
+The profile is created without connecting, so adding a network that is out of
+range cannot drop the connection you are using at the time. Higher priority
+wins when two saved networks are both available.
+
+---
+
 ## Calibrating the sensors
 
 Only RPM, speed and battery voltage are confirmed against real TD5 ECUs.
@@ -281,6 +320,8 @@ findmnt /media/td5usb
 | `fb_output.py` | framebuffer output path |
 | `touch_input.py` | reads the touchscreen from /dev/input |
 | `touch-test.py` | touch checker and orientation helper |
+| `add-wifi.sh` | add or manage WiFi networks |
+| `mount-usb.sh` | mount a stick by hand |
 | `fix-display.sh` | reinstall just the service unit |
 | `csv_logger.py` | USB stick logging |
 | `install.sh` | one-shot installer |
