@@ -66,6 +66,7 @@ class Fuelling(unittest.TestCase):
         self.assertAlmostEqual(d["air_mass_map"], 926.3)
         self.assertEqual(d["limiter"], "DRIVER")
         self.assertAlmostEqual(d["lambda"], 2.54)
+        self.assertAlmostEqual(d["ve"], 115.8)      # MAF air / MAP air
 
     def test_overrun_and_idle(self):
         d = decode(OVERRUN)
@@ -436,6 +437,59 @@ class SensorEditor(unittest.TestCase):
                              ("raw / 50.0", 3, "raw * 2"))
             with open(path) as fh:
                 self.assertIn("# mine", fh.read())
+
+
+try:
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    import pygame
+except ImportError:
+    pygame = None
+
+
+@unittest.skipIf(pygame is None, "needs pygame")
+class RecordButton(unittest.TestCase):
+    """RECORD, pick a drive, START - whatever the keyboard was used for before."""
+
+    def setUp(self):
+        import td5_dashboard as D
+        self.D, self.d = D, D.Dashboard(preview=True)
+        self.d.in_splash = False
+        self.d._state = D.ConnectionState.CONNECTED
+        self.started = []
+        self.d.logger.start = lambda *a: self.started.append(a) or True
+        self.old = D.list_drives
+        D.list_drives = lambda: [{"path": "/tmp", "label": "USB stick",
+                                  "kind": "usb", "free_mb": 9000}]
+        self.addCleanup(lambda: setattr(D, "list_drives", self.old))
+
+    def tap(self, rect):
+        self.d._on_touch(rect.center)
+        self.d._draw({}, self.d._state)
+
+    def record(self):
+        d = self.d
+        d._draw({}, d._state)
+        self.tap(d.r_rec)
+        self.tap(d.drive_rects[0])
+        self.tap(d.kb_rects["__ok__"])
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(self.started[0][0], "/tmp")
+        self.assertIs(d.modal, self.D.Modal.NONE)
+
+    def test_first_use(self):
+        self.record()
+
+    def test_after_naming_a_template(self):
+        self.d._open_keyboard("template", "Name for this template", "stage2")
+        self.d._keyboard_key("__cancel__")
+        self.d.modal = self.D.Modal.NONE
+        self.record()
+
+    def test_after_a_wifi_password(self):
+        self.d._open_keyboard("wifi", "Password", "", mask=True)
+        self.d.modal = self.D.Modal.NONE
+        self.record()
+        self.assertFalse(self.d.kb_mask)
 
 
 if __name__ == "__main__":

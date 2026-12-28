@@ -221,7 +221,7 @@ class Dashboard:
         self.logger = _NullLogger() if preview else CSVLogger(
             self.sensor_names,
             extra_names=["boost_bar", "fuel_lph", "fuel_econ", "afr",
-                         "lambda", "limiter", "driver_pos"],
+                         "lambda", "limiter", "driver_pos", "ve"],
         )
 
         self.r_rec = pygame.Rect(0, 0, 1, 1)
@@ -665,8 +665,10 @@ class Dashboard:
             for idx, rect in enumerate(self.drive_rects):
                 if rect.collidepoint(pos):
                     self.chosen_drive = self.drive_list[idx]
-                    self.kb_text = datetime.now().strftime("log_%d%b_%H%M").lower()
-                    self.modal = Modal.KEYBOARD
+                    # sets the mode too: the keyboard may last have been used
+                    # for a template or a Wi-Fi password
+                    self._open_keyboard("filename", "",
+                                        datetime.now().strftime("log_%d%b_%H%M").lower())
                     return
             for name, rect in self.modal_rects.items():
                 if rect and rect.collidepoint(pos):
@@ -1323,6 +1325,12 @@ class Dashboard:
                 sc.blit(self.f_lbl.render(unit, True, DIM),
                         (SIDE_X + val.get_width() + 7, y + 27))
             y += 49
+        if kind == "smoke":         # beside the air mass it belongs to
+            sc.blit(self.f_lbl.render("VE", True, (130, 134, 165)), (SIDE_X + 122, 113))
+            val = self.f_mh.render(fmt(data.get("ve"), "{:.0f}"), True, WHITE)
+            sc.blit(val, (SIDE_X + 122, 127))
+            sc.blit(self.f_lbl.render("%", True, DIM),
+                    (SIDE_X + 129 + val.get_width(), 140))
 
         ok = check.matches
         if table.source == "demo":

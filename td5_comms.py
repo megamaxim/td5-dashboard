@@ -455,7 +455,7 @@ class TD5Comms:
 
     @staticmethod
     def _derive(out):
-        """Boost, fuel flow, economy, AFR, lambda and active limiter."""
+        """Boost, fuel flow, economy, AFR, lambda, VE and active limiter."""
         mapb = out.get("map_pressure")
         atm = out.get("atm_pressure")
         if mapb is not None and atm is not None:
@@ -467,9 +467,15 @@ class TD5Comms:
         air = out.get("air_mass_maf") or 0
 
         # Always present, so a value from an earlier reading never lingers
-        for name in ("afr", "lambda", "fuel_lph", "fuel_econ", "fuel_econ_unit"):
+        for name in ("afr", "lambda", "fuel_lph", "fuel_econ",
+                     "fuel_econ_unit", "ve"):
             out[name] = None
         out.setdefault("boost_bar", None)
+        # The ECU's MAP air mass is what a full cylinder would hold, so the
+        # share the MAF saw go in is volumetric efficiency. Same reply again.
+        full = out.get("air_mass_map") or 0
+        if full > 0 and air > 0:
+            out["ve"] = round(100.0 * air / full, 1)
         out["limiter"] = active_limiter(
             out.get("inj_qty_raw"), out.get("driver_demand_raw"),
             out.get("torque_limit_raw"), out.get("smoke_limit_raw"),

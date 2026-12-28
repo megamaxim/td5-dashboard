@@ -61,6 +61,15 @@ way its tracks run. It relies on two things:
 The pedal's own tracks are logged as `pedal_1` to `pedal_3` and `pedal_supply` (PID 0x1B,
 bytes 3-10, taken as mV; not verified). `driver_pos` in a recording is the map position.
 
+## Volumetric efficiency
+
+`ve` in a recording, and the VE on the smoke page, is `air_mass_maf / air_mass_map` in %.
+Both come in the same reply. The ECU's MAP air mass equals 1735.7 x MAP (kPa) / intake
+temperature (K) mg per stroke, which is a completely full cylinder. That was checked on one
+public TD5 log, 273 readings, not on this car. VE takes on any MAF, MAP or temperature
+sensor error, reads low while the EGR valve is open, and climbs well above 100 % with boost
+if air leaks out after the MAF. Use steady driving, not idle or overrun.
+
 ## How fresh the values are
 
 The screen updates after every reply. RPM and fuelling are asked for most often and

@@ -329,7 +329,7 @@ leave it off.
 
 Every row starts with `time_s`, a stopwatch: seconds since you pressed RECORD, with
 no date or clock time. Then come each scaled value, each raw
-integer, and the derived boost / fuel flow / economy / AFR / lambda / limiter
+integer, and the derived boost / fuel flow / economy / AFR / lambda / limiter / `ve`
 figures. One row
 every 0.5 s. The file is flushed after each write, so pulling the stick or
 losing power never costs more than the last row.
