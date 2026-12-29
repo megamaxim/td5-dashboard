@@ -8,8 +8,7 @@ Four pages, cycled by the PAGE button:
   3  Dyno view   - power and torque from a full-throttle pull on the road
   4  Raw view    - every sensor with its formula, scaled value and raw int
 
-At maximum RPM the band segments and the lights flash in their own
-zone colours (green stays green, amber stays amber, red stays red).
+At maximum RPM the band and the lights flash, each in its own colour.
 """
 
 import getpass
@@ -61,9 +60,17 @@ GREEN_BTN = (0, 138, 62)
 RED_BTN = (186, 18, 40)
 BROWN_BTN = (140, 84, 10)
 
-G_LIT, G_DIM = (0, 232, 72), (14, 84, 84)
-Y_LIT, Y_DIM = (255, 214, 0), (74, 92, 84)
-R_LIT, R_DIM = (240, 24, 40), (84, 52, 98)
+G_LIT = (0, 232, 72)
+Y_LIT = (255, 214, 0)
+R_LIT = (240, 24, 40)
+
+# gauge page: a brighter blue of its own, light at the bottom
+SKY_TOP, SKY_LOW = (6, 62, 178), (22, 128, 244)
+ICE = (120, 228, 255)
+AMBER = (255, 186, 56)
+HOT = (255, 52, 78)
+BAND = [(0.0, (64, 200, 255)), (0.45, (150, 240, 255)), (0.62, (226, 252, 255)),
+        (0.70, AMBER), (0.80, HOT), (1.0, (255, 30, 62))]
 
 OK_C = (120, 245, 150)
 WARN_C = (255, 200, 80)
@@ -87,11 +94,10 @@ CORNER = 344                # x where the rise flattens out
 TOP_FLAT, BOT_FLAT = 106, 202
 TOP_START, BOT_START = 258, 322
 SKEW_MAX = 52               # lean of the left-hand segments
-N_SEG = 20
 
 # ---- layout -------------------------------------------------------------
-LIGHT_CY, LIGHT_R = 48, 26
-LIGHT_XS = [130, 218, 306, 424, 512, 600, 718, 806, 894]
+LIGHT_Y, LIGHT_W, LIGHT_H = 20, 96, 20
+LIGHT_XS = [40 + i * 106 for i in range(9)]
 CELL_Y0, CELL_H = 332, 98
 CELL_COLS = 4
 STATUS_Y = 532
@@ -132,22 +138,14 @@ def band_skew(x):
     return SKEW_MAX * (1.0 - smoothstep((x - BX0) / (CORNER - BX0)))
 
 
-def zone_colours(frac):
-    if frac < 1.0 / 3.0:
-        return G_LIT, G_DIM
-    if frac < 2.0 / 3.0:
-        return Y_LIT, Y_DIM
-    return R_LIT, R_DIM
-
-
-def scale_colour(share):
-    """Green to red for a share of 0 to 1."""
+def scale_colour(share, stops=SCALE):
+    """Colour at a share of 0 to 1 along some stops, green to red if not told."""
     share = max(0.0, min(1.0, share))
-    for (a, low), (b, high) in zip(SCALE, SCALE[1:]):
+    for (a, low), (b, high) in zip(stops, stops[1:]):
         if share <= b:
             f = (share - a) / (b - a)
             return tuple(int(x + (y - x) * f) for x, y in zip(low, high))
-    return SCALE[-1][1]
+    return stops[-1][1]
 
 
 def ink_on(colour):
@@ -239,7 +237,7 @@ class Dashboard:
         self._init_display()
         self._init_fonts()
         self._load_logo()
-        self._build_segments()
+        self._build_gauge()
 
         self.sensors = load_sensors()
         self.sensor_names = [n for n, s in self.sensors.items() if s.enabled]
@@ -471,8 +469,8 @@ class Dashboard:
 
         self.f_huge = pick(78, True, mono)
         self.f_big = pick(42, True, mono)
-        self.f_rpm = pick(116, True, mono)
-        self.f_cell = pick(52, True, mono)
+        self.f_rpm = pick(112, True, prop)
+        self.f_cell = pick(47, True, prop)
         self.f_cname = pick(19, True, prop)
         self.f_grid = pick(25, True, prop)
         self.f_axis = pick(17, True, prop)
@@ -499,29 +497,91 @@ class Dashboard:
             except Exception as exc:
                 print("[dash] logo: %s" % exc)
 
-    def _build_segments(self):
-        """Pre-compute the quad for every band segment."""
-        self.segments = []
-        for i in range(N_SEG):
-            xa = BX0 + (BX1 - BX0) * (i / float(N_SEG))
-            xb = BX0 + (BX1 - BX0) * ((i + 1) / float(N_SEG))
-            quad = [
-                (xa + band_skew(xa), band_top(xa)),
-                (xb + band_skew(xb), band_top(xb)),
-                (xb, band_bottom(xb)),
-                (xa, band_bottom(xa)),
-            ]
-            self.segments.append({
-                "quad": quad,
-                "frac": i / float(N_SEG - 1),
-                "top": (quad[0], quad[1]),
-                "div": (quad[1], quad[2]),
-            })
+    def _build_gauge(self):
+        """
+        Draw everything on the gauge page that never changes once, at twice
+        the size and scaled down so the curves are smooth.
+        """
+        big = pygame.Surface((W * 2, STATUS_Y * 2), pygame.SRCALPHA)
+        bend = 18                           # rounded right-hand end
+        turn = [math.radians(a) for a in range(-90, 1, 6)]
+        end = [(BX1 - bend + bend * math.cos(a), TOP_FLAT + bend + bend * math.sin(a))
+               for a in turn]
+        end += [(x, TOP_FLAT + BOT_FLAT - y) for x, y in reversed(end)]
+        shape = [(x + band_skew(x), band_top(x))
+                 for x in range(BX0, BX1 - bend, 3)] + end + \
+                [(x, band_bottom(x)) for x in range(BX1 - bend, BX0 - 1, -3)]
+        outline = [(x * 2, y * 2) for x, y in shape]
+        pygame.draw.polygon(big, (255, 255, 255, 255), outline)
+        mask = pygame.transform.smoothscale(big, (W, STATUS_Y))
 
-        self.band_outline_top = [
-            (x + band_skew(x), band_top(x)) for x in range(BX0, BX1 + 1, 4)]
-        self.band_outline_bot = [
-            (x, band_bottom(x)) for x in range(BX0, BX1 + 1, 4)]
+        # the lit band: colour along it, brighter towards the top
+        lit = pygame.Surface((W, STATUS_Y), pygame.SRCALPHA)
+        for x in range(BX0, min(W, BX1 + SKEW_MAX)):
+            colour = scale_colour((x - BX0) / float(BX1 - BX0), BAND)
+            pygame.draw.line(lit, colour, (x, 0), (x, STATUS_Y))
+        shade = pygame.Surface((W, STATUS_Y), pygame.SRCALPHA)
+        for x in range(BX0, BX1 + 1):
+            top, low = int(band_top(x)), int(band_bottom(x))
+            for y in range(top, low + 1):
+                f = (y - top) / float(max(1, low - top))
+                shade.set_at((x, y), (0, 40, 120, int(64 * f * f)))
+        lit.blit(shade, (0, 0))
+        lit.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        self.g_lit = lit
+        # top and bottom of the band in every column, for its leading edge
+        alpha = [[y for y in range(80, STATUS_Y - 200)
+                  if mask.get_at((x, y))[3] > 127] for x in range(W)]
+        self.g_edge = [(ys[0], ys[-1]) if ys else None for ys in alpha]
+
+        back = pygame.Surface((W, STATUS_Y), 0, self.screen)
+        for y in range(STATUS_Y):
+            f = y / float(STATUS_Y - 1)
+            back.fill([int(a + (b - a) * f) for a, b in zip(SKY_TOP, SKY_LOW)],
+                      (0, y, W, 1))
+        # unlit band and lights, and the cards, are glass over the blue
+        glass = mask.copy()
+        glass.fill((255, 255, 255, 44), special_flags=pygame.BLEND_RGBA_MULT)
+        back.blit(glass, (0, 0))
+        big.fill((0, 0, 0, 0))
+        for x in LIGHT_XS:
+            pygame.draw.rect(big, (255, 255, 255, 48),
+                             (x * 2, LIGHT_Y * 2, LIGHT_W * 2, LIGHT_H * 2),
+                             border_radius=LIGHT_H)
+        self.cards = []
+        cw = (W - 12) // CELL_COLS
+        for i in range(8):
+            card = pygame.Rect(10 + (i % CELL_COLS) * cw,
+                               CELL_Y0 + (i // CELL_COLS) * (CELL_H + 2),
+                               cw - 8, CELL_H - 6)
+            self.cards.append(card)
+            double = pygame.Rect(card.x * 2, card.y * 2, card.w * 2, card.h * 2)
+            pygame.draw.rect(big, (4, 44, 140, 120), double, border_radius=28)
+            pygame.draw.rect(big, (170, 226, 255, 120), double, 2, border_radius=28)
+        back.blit(pygame.transform.smoothscale(big, (W, STATUS_Y)), (0, 0))
+
+        # rpm marks above the band, in thousands
+        for n in range(1000, RPM_MAX + 1, 1000):
+            x = BX0 + (BX1 - BX0) * rpm_fraction(n)
+            text = self.f_axis.render(str(n // 1000), True,
+                                      (255, 176, 186) if n >= 4000 else ICE)
+            back.blit(text, text.get_rect(
+                midbottom=(x + band_skew(x), band_top(x) - 8)))
+        self.g_back = back
+
+        self.g_lights = []
+        for colour in [ICE] * 3 + [AMBER] * 3 + [HOT] * 3:
+            glow = pygame.Surface((LIGHT_W * 2 + 80, LIGHT_H * 2 + 80),
+                                  pygame.SRCALPHA)
+            for k in range(9, 0, -1):       # soft edge: wide and faint first
+                pygame.draw.rect(glow, colour + (int(110 * (1 - k / 10.0) ** 2),),
+                                 (40 - k * 4, 40 - k * 4, LIGHT_W * 2 + k * 8,
+                                  LIGHT_H * 2 + k * 8), border_radius=60)
+            pygame.draw.rect(glow, colour + (255,),
+                             (40, 40, LIGHT_W * 2, LIGHT_H * 2),
+                             border_radius=LIGHT_H)
+            self.g_lights.append(pygame.transform.smoothscale(
+                glow, (LIGHT_W + 40, LIGHT_H + 40)))
 
     # ---- comms ----------------------------------------------------------
     def _start_comms(self, timeout):
@@ -1133,55 +1193,20 @@ class Dashboard:
         redline = frac >= 0.985
         flash_on = redline and math.sin(time.monotonic() * FLASH_HZ * 2 * math.pi) > 0
 
-        self._draw_lights(sc, frac, redline, flash_on)
-        self._draw_band(sc, frac, redline, flash_on)
+        sc.blit(self.g_back, (0, 0))
+        for i, x in enumerate(LIGHT_XS):
+            if flash_on if redline else frac >= (i + 1) / 9.0:
+                sc.blit(self.g_lights[i], (x - 20, LIGHT_Y - 20))
+        reach = int(BX0 + (BX1 - BX0) * frac)
+        if redline:
+            reach = W if flash_on else 0
+        if reach > BX0:
+            sc.blit(self.g_lit, (0, 0), (0, 0, reach, STATUS_Y))
+            edge = self.g_edge[min(reach, W - 1)]
+            if edge and not redline:
+                pygame.draw.line(sc, WHITE, (reach, edge[0]), (reach, edge[1]), 4)
         self._draw_rpm_speed(sc, data, frac)
         self._draw_cells(sc, data)
-
-    def _draw_lights(self, sc, frac, redline, flash_on):
-        groups = [G_LIT, G_LIT, G_LIT, Y_LIT, Y_LIT, Y_LIT, R_LIT, R_LIT, R_LIT]
-        dims = [G_DIM, G_DIM, G_DIM, Y_DIM, Y_DIM, Y_DIM, R_DIM, R_DIM, R_DIM]
-        for i, cx in enumerate(LIGHT_XS):
-            lit_col, dim_col = groups[i], dims[i]
-            if redline:
-                on = flash_on
-            else:
-                on = frac >= (i + 1) / 9.0
-            colour = lit_col if on else dim_col
-
-            if on:
-                glow = pygame.Surface((LIGHT_R * 5, LIGHT_R * 5), pygame.SRCALPHA)
-                pygame.draw.circle(glow, lit_col + (46,),
-                                   (LIGHT_R * 2 + LIGHT_R // 2,
-                                    LIGHT_R * 2 + LIGHT_R // 2),
-                                   int(LIGHT_R * 1.9))
-                sc.blit(glow, (cx - LIGHT_R * 2 - LIGHT_R // 2,
-                               LIGHT_CY - LIGHT_R * 2 - LIGHT_R // 2))
-            pygame.draw.circle(sc, colour, (cx, LIGHT_CY), LIGHT_R)
-            if on:
-                hi = tuple(min(255, c + 70) for c in lit_col)
-                pygame.draw.circle(sc, hi, (cx - 6, LIGHT_CY - 6), LIGHT_R // 3)
-            pygame.draw.circle(sc, (0, 0, 0), (cx, LIGHT_CY), LIGHT_R, 1)
-
-    def _draw_band(self, sc, frac, redline, flash_on):
-        for seg in self.segments:
-            lit_col, dim_col = zone_colours(seg["frac"])
-            if redline:
-                on = flash_on
-            else:
-                on = frac >= seg["frac"]
-            pygame.draw.polygon(sc, lit_col if on else dim_col, seg["quad"])
-            if on:
-                pygame.draw.line(sc, (255, 255, 255), seg["top"][0], seg["top"][1], 3)
-            pygame.draw.line(sc, BG, seg["div"][0], seg["div"][1], 3)
-
-        pygame.draw.lines(sc, WHITE, False, self.band_outline_top, 2)
-        pygame.draw.lines(sc, WHITE, False, self.band_outline_bot, 2)
-        pygame.draw.line(sc, WHITE,
-                         (BX0 + band_skew(BX0), band_top(BX0)),
-                         (BX0, band_bottom(BX0)), 2)
-        pygame.draw.line(sc, WHITE,
-                         (BX1, band_top(BX1)), (BX1, band_bottom(BX1)), 2)
 
     def _draw_rpm_speed(self, sc, data, frac):
         rpm = int(data.get("rpm") or 0)
@@ -1192,14 +1217,14 @@ class Dashboard:
         # digits stay put: they are lined up on the right
         box = text.get_rect(midright=(640, cy))
         if frac > 0.78:
-            pygame.draw.rect(sc, R_LIT, (box.x - 10, 212, box.w + 20, 110),
-                             border_radius=10)
+            pygame.draw.rect(sc, HOT, (box.x - 14, 212, box.w + 28, 110),
+                             border_radius=18)
         sc.blit(text, box)
-        sc.blit(self.f_mb.render("rpm", True, LABEL), (656, 286))
+        sc.blit(self.f_mb.render("rpm", True, ICE), (664, 286))
 
         text = self.f_rpm.render(str(spd), True, WHITE)
         sc.blit(text, text.get_rect(midright=(940, cy)))
-        sc.blit(self.f_mb.render("km/h", True, LABEL), (952, 286))
+        sc.blit(self.f_mb.render("km/h", True, ICE), (952, 286))
 
     def _draw_cells(self, sc, data):
         econ_unit = data.get("fuel_econ_unit") or ""
@@ -1213,25 +1238,15 @@ class Dashboard:
             ("FUEL ECON", fmt(data.get("fuel_econ"), "{:.1f}"), econ_unit),
             ("AIR TEMP", fmt(data.get("air_temp"), "{:.0f}"), "C"),
         ]
-        cw = W // CELL_COLS
-        for i, (label, value, unit) in enumerate(cells):
-            cx = (i % CELL_COLS) * cw
-            cy = CELL_Y0 + (i // CELL_COLS) * (CELL_H + 3)
-            pygame.draw.rect(sc, CELL, (cx + 2, cy, cw - 4, CELL_H))
-            pygame.draw.rect(sc, LINE, (cx + 2, cy, cw - 4, CELL_H), 1)
-
-            lab = self.f_cname.render(label, True, LABEL)
-            sc.blit(lab, (cx + 12, cy + 7))
-
-            val = self.f_cell.render(value, True, WHITE)
-            uni = self.f_cname.render(unit, True, LABEL) if unit else None
-            uw = uni.get_width() + 7 if uni else 0
-            vx = cx + cw - 14 - uw - val.get_width()
-            vy = cy + CELL_H - val.get_height() - 1
-            sc.blit(val, (vx, vy))
-            if uni:
-                sc.blit(uni, (cx + cw - 14 - uni.get_width(),
-                              cy + CELL_H - uni.get_height() - 11))
+        for card, (label, value, unit) in zip(self.cards, cells):
+            sc.blit(self.f_cname.render(label, True, ICE), (card.x + 14, card.y + 7))
+            right = card.right - 14
+            if unit:
+                text = self.f_cname.render(unit, True, ICE)
+                sc.blit(text, text.get_rect(bottomright=(right, card.bottom - 11)))
+                right -= text.get_width() + 7
+            text = self.f_cell.render(value, True, WHITE)
+            sc.blit(text, text.get_rect(bottomright=(right, card.bottom)))
 
     # ---- map page -------------------------------------------------------
     def _draw_map_page(self, sc, data):
