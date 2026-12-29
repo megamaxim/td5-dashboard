@@ -78,7 +78,7 @@ bytes. This is corrected at startup. See [docs/LIVE_MAPS.md](docs/LIVE_MAPS.md).
 
 ---
 
-## The three pages
+## The four pages
 
 **Gauge page** — RPM band across the top with nine shift lights, big RPM and
 speed figures, and eight data cells. At maximum RPM the band and lights flash,
@@ -88,6 +88,11 @@ each keeping its own zone colour.
 position lit up, and which one is setting the fuel. You read the
 maps from the ECU with a button and save them as a template. See
 [docs/LIVE_MAPS.md](docs/LIVE_MAPS.md).
+
+**Dyno page** — power and torque from one full-throttle pull, worked out from
+weight, road speed and acceleration, with a coast test for tyre and air losses.
+Compare runs, average both directions, copy to USB. Read
+[docs/DYNO.md](docs/DYNO.md) before the first run.
 
 **Raw page** — every sensor listed with its PID, formula, scaled value and raw
 integer. This is the calibration screen.
@@ -377,6 +382,8 @@ findmnt /media/td5usb
 | `fix-display.sh` | reinstall just the service unit |
 | `csv_logger.py` | USB stick logging |
 | `engine_maps.py` | the three fuel maps: templates and looking up |
+| `dyno.py` | the dyno sums, separate from the screen |
+| `docs/DYNO.md` | how to do a dyno run, and what the result is worth |
 | `docs/LIVE_MAPS.md` | how the map page works, and the fuelling byte map |
 | `tests/` | checks that need no car: `python3 -m unittest discover tests` |
 | `install.sh` | one-shot installer |

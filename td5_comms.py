@@ -19,6 +19,7 @@ import time
 from collections import namedtuple
 from enum import Enum, auto
 
+from dyno import DemoTruck
 from sensor_config import load_sensors, group_by_pid
 from engine_maps import (ADDRESSES, KINDS, EngineMap, MapError, check_kind,
                          demo_maps, load_active, map_size)
@@ -72,6 +73,8 @@ SLOW = None
 ORDER = [0x09, 0x1D, 0x1C, 0x09, 0x0D, SLOW]
 # While a map is showing: mostly the two that move its live cell
 MAP_ORDER = [0x09, 0x1D, 0x09, 0x1D, SLOW]
+# On the dyno page: rpm and road speed, which the sums are made of
+DYNO_ORDER = [0x09, 0x1D, 0x0D, 0x09, 0x1D, 0x09, 0x0D, 0x1C, SLOW]
 
 # ---- reading the maps (service 0x23, read only) -------------------------
 MEM_CHUNK = 60             # bytes per read; short replies carry up to 62
@@ -169,7 +172,7 @@ class TD5Comms:
         self._uart = Ftdi() if FTDI_AVAILABLE else None
         self._gap_floor = PID_GAP_MIN
         self._last_rx = 0.0
-        self.focus = None           # map on screen, or None
+        self.focus = None           # map on screen, "dyno", or None
         self.maps_cb = None         # called as maps_cb(maps, message, busy)
         self._maps_due = False      # set by request_maps()
         self.fault = ""             # what the last failed request got back
@@ -380,7 +383,8 @@ class TD5Comms:
         """Whose turn it is. One that never answers gets only a rare turn."""
         if self._first:
             return self._first.pop(0)
-        order = MAP_ORDER if self.focus else ORDER
+        order = DYNO_ORDER if self.focus == "dyno" else \
+            MAP_ORDER if self.focus else ORDER
         rest = [p for p in self.pid_groups if p not in order]
         for _ in range(2 * len(order)):
             pid = order[self._step % len(order)]
@@ -587,6 +591,7 @@ class TD5Comms:
         print("[comms] demo mode running")
         t0 = time.monotonic()
         maps = load_active()[1]
+        truck, last = DemoTruck(), t0
         while not self._stop.is_set():
             if self._maps_due:
                 self._maps_due = False
@@ -601,6 +606,13 @@ class TD5Comms:
             maf_raw = int(rpm * 0.7 + abs(math.sin(t * 0.07)) * 200)
             atm = 1.013
             boost = abs(math.sin(t * 0.5)) * 0.45 - 0.05
+            now, step = time.monotonic(), 0.0
+            step, last = min(0.2, now - last), now
+            if self.focus == "dyno":        # something to practise a run on
+                for _ in range(5):
+                    truck.step(step / 5)
+                rpm, spd, pedal = int(truck.rpm), int(truck.kmh), truck.pedal
+                boost = 0.02 if pedal < 5000 else min(1.2, (rpm - 1200) / 900.0)
 
             out = {
                 "rpm": rpm, "rpm_raw": rpm,

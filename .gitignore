@@ -29,3 +29,7 @@ Thumbs.db
 
 # ---- your ECU maps (never tracked) ----
 map_templates/
+
+# ---- dyno settings and runs (never tracked) ----
+dyno.json
+dyno_runs/

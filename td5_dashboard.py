@@ -2,10 +2,11 @@
 td5_dashboard.py — Land Rover TD5 touchscreen dashboard
 Raspberry Pi 5, Debian Bookworm Lite 64-bit, 1024x600 HDMI panel.
 
-Three pages, cycled by the PAGE button:
+Four pages, cycled by the PAGE button:
   1  Gauge view  - RPM band, 9 shift lights, eight data cells
   2  Map view    - smoke, driver and torque maps with the live position lit up
-  3  Raw view    - every sensor with its formula, scaled value and raw int
+  3  Dyno view   - power and torque from a full-throttle pull on the road
+  4  Raw view    - every sensor with its formula, scaled value and raw int
 
 At maximum RPM the band segments and the lights flash in their own
 zone colours (green stays green, amber stays amber, red stays red).
@@ -23,6 +24,7 @@ from enum import Enum, auto
 
 import pygame
 
+import dyno
 from csv_logger import CSVLogger, list_drives, safe_filename
 import network
 from engine_maps import (KINDS, MapError, MatchCheck, demo_maps, find_template,
@@ -135,6 +137,7 @@ def fmt(value, spec="{:.1f}"):
 class Page(Enum):
     GAUGE = auto()
     MAPS = auto()
+    DYNO = auto()
     RAW = auto()
 
 
@@ -147,6 +150,7 @@ class Modal(Enum):
     FORMULA = auto()
     NETWORK = auto()
     TEMPLATES = auto()
+    DYNO = auto()
 
 
 class _NullLogger:
@@ -246,11 +250,22 @@ class Dashboard:
         self.r_tabs = {kind: pygame.Rect(SIDE_X + i * 67, 474, 62, 52)
                        for i, kind in enumerate(KINDS)}
         self.show_lambda = False
+
+        # dyno page
+        self.dyno_set = dyno.load_settings()
+        self.dyno = dyno.Recorder(self.dyno_set)
+        self.dyno_run = None                    # newest curve on screen
+        self.dyno_last = None                   # the run before it
+        self.dyno_ref = dyno.load_reference()   # dashed curve to compare with
+        self.dyno_saved = None                  # its file, for copying to USB
+        self.dyno_msg = ""
+        self.dyno_rects = {}
         self.r_conn = pygame.Rect(0, 0, 1, 1)
         self.r_pwr = pygame.Rect(0, 0, 1, 1)
 
         # RECORD flow: pick a drive, then type a name
         self.drive_list = []
+        self.drive_for = "log"         # log | dyno: what the drive is wanted for
         self.drive_rects = []
         self.chosen_drive = None
         self.kb_text = ""
@@ -491,6 +506,7 @@ class Dashboard:
             self._data.update(data)
             if data.get("pid") in (None, 0x1D):     # once per fuelling reading
                 self._check_maps(data)
+            self.dyno.feed(data)
         self.logger.update(data)
 
     def _on_maps(self, maps, message, busy):
@@ -608,6 +624,9 @@ class Dashboard:
             self._state = state
             if state is not ConnectionState.CONNECTED:
                 self.map_busy = False
+            if state not in (ConnectionState.CONNECTED, ConnectionState.DEMO) \
+                    and self.dyno.state != "idle":
+                self.dyno.cancel("Lost the ECU")
 
     # ---- main loop ------------------------------------------------------
     def run(self):
@@ -633,6 +652,7 @@ class Dashboard:
                         self.want_templates = False
                         if self.modal is Modal.NONE:
                             self._open_templates()
+                    self._dyno_collect()
                     self._draw(data, state)
                 self.clock.tick(FPS)
         except KeyboardInterrupt:
@@ -667,6 +687,9 @@ class Dashboard:
                     self.chosen_drive = self.drive_list[idx]
                     # sets the mode too: the keyboard may last have been used
                     # for a template or a Wi-Fi password
+                    if self.drive_for == "dyno":
+                        self._dyno_copy(self.chosen_drive)
+                        return
                     self._open_keyboard("filename", "",
                                         datetime.now().strftime("log_%d%b_%H%M").lower())
                     return
@@ -722,6 +745,13 @@ class Dashboard:
                     return
             return
 
+        if self.modal is Modal.DYNO:
+            for key, rect in self.modal_rects.items():
+                if rect.collidepoint(pos):
+                    self._dyno_setup_key(key)
+                    return
+            return
+
         if self.modal is Modal.FORMULA:
             for key, rect in self.edit_rects.items():
                 if rect.collidepoint(pos):
@@ -757,6 +787,11 @@ class Dashboard:
                     return
             if self.map_kind == "smoke" and self.r_grid.collidepoint(pos):
                 self.show_lambda = not self.show_lambda
+        elif self.page is Page.DYNO:
+            for name, rect in self.dyno_rects.items():
+                if rect.collidepoint(pos):
+                    self._dyno_button(name)
+                    return
         elif self.page is Page.RAW:
             for name, rect in self.row_rects:
                 if rect.collidepoint(pos):
@@ -774,6 +809,10 @@ class Dashboard:
         if self.logger.recording:
             self.logger.stop()
             return
+        self._pick_drive("log")
+
+    def _pick_drive(self, purpose):
+        self.drive_for = purpose
         self.drive_list = list_drives()
         self.chosen_drive = None
         self.modal = Modal.DRIVE
@@ -950,7 +989,10 @@ class Dashboard:
         return value, ""
 
     def _toggle_page(self):
-        order = [Page.GAUGE, Page.MAPS, Page.RAW]
+        order = [Page.GAUGE, Page.MAPS, Page.DYNO, Page.RAW]
+        if self.page is Page.DYNO and self.dyno.state != "idle":
+            with self._lock:
+                self.dyno.cancel()
         self.page = order[(order.index(self.page) + 1) % len(order)]
         self.scroll = 0
         self._set_focus()
@@ -958,7 +1000,8 @@ class Dashboard:
     def _set_focus(self):
         """Poll what the map on screen needs faster than the rest."""
         if self.comms:
-            self.comms.focus = self.map_kind if self.page is Page.MAPS else None
+            self.comms.focus = {Page.MAPS: self.map_kind,
+                                Page.DYNO: "dyno"}.get(self.page)
 
     def _modal_action(self, name):
         if name == "cancel":
@@ -1035,6 +1078,8 @@ class Dashboard:
             self._draw_gauge_page(sc, data)
         elif self.page is Page.MAPS:
             self._draw_map_page(sc, data)
+        elif self.page is Page.DYNO:
+            self._draw_dyno_page(sc, data)
         else:
             self._draw_raw_page(sc, data)
         self._draw_status(sc, state)
@@ -1427,6 +1472,338 @@ class Dashboard:
             pygame.draw.rect(sc, LINE, (W - 4, top, 3, area))
             pygame.draw.rect(sc, DIM, (W - 4, bar_y, 3, bar_h))
 
+    # ---- dyno page ------------------------------------------------------
+    def _dyno_collect(self):
+        """Take a finished run or coast from the recorder, off its thread."""
+        with self._lock:
+            run, self.dyno.result = self.dyno.result, None
+            coast, self.dyno.coast_result = self.dyno.coast_result, None
+            if self.dyno.message:
+                self.dyno_msg, self.dyno.message = self.dyno.message, ""
+        if coast:
+            first = self.dyno_set.get("coast")
+            both = first and not first.get("both")
+            if both:
+                coast = dict(dyno.average_coast(first, coast), both=True)
+            self.dyno_set["coast"] = coast
+            self.dyno_msg = "Coast test done, both ways averaged" if both else \
+                "Coast test done. Do it again the other way"
+            self._dyno_store()
+        if run:
+            self.dyno_last, self.dyno_run = self.dyno_run, run
+            self.dyno_msg = ""
+            self._dyno_keep(run)
+
+    def _dyno_keep(self, run):
+        try:
+            self.dyno_saved = dyno.save_run(run)
+        except OSError as exc:
+            self.dyno_saved = None
+            self.dyno_msg = "Not saved: %s" % exc.strerror
+
+    def _dyno_store(self):
+        try:
+            dyno.save_settings(self.dyno_set)
+        except OSError as exc:
+            self.dyno_msg = "Settings not saved: %s" % exc.strerror
+
+    def _dyno_button(self, name):
+        busy = self.dyno.state != "idle"
+        if name == "start":
+            if not busy and not self.dyno_set["weight_kg"]:
+                self.dyno_msg = "Set the weight first"
+                self.modal, self.modal_rects = Modal.DYNO, {}
+                return
+            self.dyno_msg = ""
+            with self._lock:
+                self.dyno.cancel() if busy else self.dyno.arm()
+        elif busy:
+            return
+        elif name == "setup":
+            self.modal, self.modal_rects = Modal.DYNO, {}
+        elif name == "compare" and self.dyno_run:
+            # tap once to keep this run as the dashed one, again to drop it
+            self.dyno_ref = None if self.dyno_ref is self.dyno_run \
+                else self.dyno_run
+            try:
+                dyno.save_reference(self.dyno_ref)
+            except OSError as exc:
+                self.dyno_msg = "Not saved: %s" % exc.strerror
+        elif name == "both" and self.dyno_run and self.dyno_last:
+            try:
+                run = dyno.average(self.dyno_last, self.dyno_run)
+            except ValueError as exc:
+                self.dyno_msg = str(exc)
+                return
+            self.dyno_last, self.dyno_run = None, run
+            self.dyno_msg = ""
+            self._dyno_keep(run)
+        elif name == "usb" and self.dyno_saved:
+            self._pick_drive("dyno")
+
+    def _dyno_copy(self, drive):
+        self.modal = Modal.NONE
+        name = os.path.basename(self.dyno_saved)
+        try:
+            with open(self.dyno_saved, "rb") as src, \
+                    open(os.path.join(drive["path"], name), "wb") as dst:
+                dst.write(src.read())
+                dst.flush()
+                os.fsync(dst.fileno())
+            self.dyno_msg = "Copied to %s" % drive["label"]
+        except OSError as exc:
+            self.dyno_msg = "Copy failed: %s" % exc.strerror
+
+    def _dyno_setup_key(self, key):
+        if key == "done":
+            self.modal = Modal.NONE
+            self._dyno_store()
+        elif key == "coast":
+            self.modal = Modal.NONE
+            self._dyno_store()
+            self.dyno_msg = ""
+            with self._lock:
+                self.dyno.arm_coast()
+        elif key == "forget":
+            self.dyno_set["coast"] = None
+        else:
+            name, step = key
+            dyno.change(self.dyno_set, name, step)
+            if name == "speed_pct":     # the coast was worked out with the old one
+                self.dyno_set["coast"] = None
+
+    DYNO_X, DYNO_Y, DYNO_W, DYNO_H = 58, 44, 690, 430
+    KW_C, NM_C = (255, 120, 40), CYAN
+
+    def _draw_dyno_page(self, sc, data):
+        state = self.dyno.state
+        if state == "idle":
+            self._draw_dyno_chart(sc)
+        else:
+            self._draw_dyno_live(sc, data, state)
+        self._draw_dyno_side(sc, state)
+
+    def _draw_dyno_live(self, sc, data, state):
+        rpm = data.get("rpm") or 0
+        top = rpm >= RPM_MAX - 200
+        title, colour, lines = {
+            "armed": ("READY", G_LIT, ["3rd gear, about 1500 rpm, level empty road.",
+                                       "Then full throttle, and hold it."]),
+            "pull": ("LIFT OFF" if top else "MEASURING", R_LIT if top else Y_LIT,
+                     ["Hold full throttle. Lift off to finish."]),
+            "coast_wait": ("COAST TEST", G_LIT, [
+                "Get to about %d km/h, then neutral and clutch up."
+                % dyno.COAST_FROM, "Leave the engine running. Do not brake."]),
+            "coast": ("ROLLING", Y_LIT, ["Stay off the brake until %d km/h."
+                                         % dyno.COAST_TO]),
+        }[state]
+        text = self.f_splash.render(title, True, colour)
+        sc.blit(text, (404 - text.get_width() // 2, 70))
+        for i, line in enumerate(lines):
+            text = self.f_mb.render(line, True, WHITE)
+            sc.blit(text, (404 - text.get_width() // 2, 146 + i * 32))
+        for x, value, unit in ((230, data.get("rpm"), "rpm"),
+                               (578, data.get("speed"), "km/h")):
+            text = self.f_huge.render(fmt(value, "{:.0f}"), True, WHITE)
+            sc.blit(text, (x - text.get_width() // 2, 250))
+            text = self.f_mb.render(unit, True, (130, 134, 165))
+            sc.blit(text, (x - text.get_width() // 2, 344))
+        frac = rpm_fraction(rpm)
+        pygame.draw.rect(sc, DARK, (58, 420, 690, 26), border_radius=5)
+        if frac > 0:
+            pygame.draw.rect(sc, colour, (58, 420, int(690 * frac), 26),
+                             border_radius=5)
+
+    def _draw_dyno_chart(self, sc):
+        x0, y0, w, h = self.DYNO_X, self.DYNO_Y, self.DYNO_W, self.DYNO_H
+        run, ref = self.dyno_run, self.dyno_ref
+        if ref is run:
+            ref = None
+        shown = [r for r in (ref, run) if r]
+        if not shown:
+            text = self.f_mh.render("No run yet", True, WHITE)
+            sc.blit(text, (404 - text.get_width() // 2, 190))
+            steps = ["1  SETUP: enter the weight as driven",
+                     "2  SETUP: COAST TEST, once each way",
+                     "3  START RUN, then full throttle in 3rd"]
+            for i, line in enumerate(steps):
+                sc.blit(self.f_mb.render(line, True, (150, 158, 190)),
+                        (190, 246 + i * 36))
+            return
+        lo = min(r["points"][0]["rpm"] for r in shown) // 500 * 500
+        hi = -(-max(r["points"][-1]["rpm"] for r in shown) // 500) * 500
+        kw_top = -(-max(r["peak_kw"] for r in shown) * 1.08 // 20) * 20
+        nm_top = -(-max(r["peak_nm"] for r in shown) * 1.08 // 50) * 50
+
+        def px(n):
+            return x0 + (n - lo) * w / float(hi - lo)
+
+        pygame.draw.rect(sc, CELL, (x0, y0, w, h))
+        for n in range(int(lo), int(hi) + 1, 500):
+            pygame.draw.line(sc, LINE, (px(n), y0), (px(n), y0 + h))
+            text = self.f_lbl.render(str(n), True, (130, 134, 165))
+            sc.blit(text, (px(n) - text.get_width() // 2, y0 + h + 6))
+        for i in range(6):
+            y = y0 + h - h * i / 5.0
+            pygame.draw.line(sc, LINE, (x0, y), (x0 + w, y))
+            text = self.f_lbl.render("%.0f" % (kw_top * i / 5), True, self.KW_C)
+            sc.blit(text, (x0 - text.get_width() - 7, y - 8))
+            text = self.f_lbl.render("%.0f" % (nm_top * i / 5), True, self.NM_C)
+            sc.blit(text, (x0 + w + 7, y - 8))
+        sc.blit(self.f_btn.render("kW", True, self.KW_C), (x0 - 32, 14))
+        text = self.f_btn.render("Nm", True, self.NM_C)
+        sc.blit(text, (x0 + w + 7, 14))
+        for r in shown:
+            for name, scale, colour in (("kw", kw_top, self.KW_C),
+                                        ("nm", nm_top, self.NM_C)):
+                line = [(px(p["rpm"]), y0 + h - h * max(0, p[name]) / scale)
+                        for p in r["points"]]
+                if r is ref and run:
+                    dim = tuple(int(c * 0.6) for c in colour)
+                    for a, b in list(zip(line, line[1:]))[::2]:
+                        pygame.draw.line(sc, dim, a, b, 3)
+                else:
+                    pygame.draw.lines(sc, colour, False, line, 4)
+        r = run or ref
+        where = "At the flywheel (estimated)" if r["flywheel"] else "At the wheels"
+        if not r["losses"]:
+            where, colour = where + "   NO COAST TEST: reads low", WARN_C
+        else:
+            colour = (150, 158, 190)
+        if r["runs"] == 2:
+            where += "   average of 2 runs"
+        text = self.f_btn.render(where, True, colour)
+        sc.blit(text, (x0 + w // 2 - text.get_width() // 2, 14))
+
+    def _draw_dyno_side(self, sc, state):
+        x, w = SIDE_X - 6, W - SIDE_X - 6
+        run = self.dyno_run or self.dyno_ref
+        busy = state != "idle"
+        y = 8
+        if run:
+            hp = run["peak_kw"] / dyno.KW_PER_HP
+            rows = [("POWER at %d" % run["peak_kw_rpm"], "%.0f" % run["peak_kw"],
+                     "kW  %.0f hp" % hp, self.KW_C),
+                    ("TORQUE at %d" % run["peak_nm_rpm"], "%.0f" % run["peak_nm"],
+                     "Nm", self.NM_C),
+                    ("LOWEST LAMBDA", fmt(run["min_lambda"], "{:.2f}"), "", WHITE),
+                    ("MOST BOOST", fmt(run["max_boost"], "{:.2f}"), "bar", WHITE)]
+            for label, value, unit, colour in rows:
+                sc.blit(self.f_lbl.render(label, True, (130, 134, 165)), (x, y))
+                text = self.f_mh.render(value, True, colour)
+                sc.blit(text, (x, y + 15))
+                sc.blit(self.f_btn.render(unit, True, (150, 158, 190)),
+                        (x + text.get_width() + 7, y + 25))
+                y += 52
+        if run and self.dyno_run and self.dyno_ref and \
+                self.dyno_ref is not self.dyno_run:
+            d = self.dyno_run["peak_kw"] - self.dyno_ref["peak_kw"]
+            n = self.dyno_run["peak_nm"] - self.dyno_ref["peak_nm"]
+            sc.blit(self.f_btn.render("%+.0f kW  %+.0f Nm" % (d, n), True, WHITE),
+                    (x, y))
+        # message, wrapped, above the buttons
+        words, lines = self.dyno_msg.split(), [""]
+        for word in words:
+            if self.f_small.size(lines[-1] + " " + word)[0] > w:
+                lines.append("")
+            lines[-1] = (lines[-1] + " " + word).strip()
+        for i, line in enumerate(lines[:3]):
+            sc.blit(self.f_small.render(line, True, Y_LIT), (x, 242 + i * 19))
+
+        has = bool(self.dyno_run) and not busy
+        half = (w - 6) // 2
+        kept = self.dyno_run is not None and self.dyno_ref is self.dyno_run
+        buttons = [
+            ("start", (x, 306, w, 64), "CANCEL" if busy else "START RUN",
+             (110, 24, 34) if busy else (0, 110, 50), True),
+            ("both", (x, 378, half, 46), "AVERAGE",
+             (0, 60, 120), has and self.dyno_last is not None),
+            ("compare", (x + half + 6, 378, half, 46), "KEPT" if kept else "COMPARE",
+             (0, 100, 90) if kept else (0, 60, 120), has),
+            ("usb", (x, 430, half, 46), "TO USB", (0, 60, 120),
+             has and self.dyno_saved is not None),
+            ("setup", (x + half + 6, 430, half, 46), "SETUP", (0, 60, 120),
+             not busy)]
+        self.dyno_rects = {}
+        for name, box, label, fill, live in buttons:
+            rect = pygame.Rect(box)
+            pygame.draw.rect(sc, fill if live else PANEL, rect, border_radius=6)
+            font = self.f_mb if name == "start" else self.f_btn
+            text = font.render(label, True, WHITE if live else DIM)
+            sc.blit(text, (rect.centerx - text.get_width() // 2,
+                           rect.centery - text.get_height() // 2))
+            if live:
+                self.dyno_rects[name] = rect
+        weight = self.dyno_set["weight_kg"]
+        note = "weight not set" if not weight else "%d kg" % weight
+        coast = self.dyno_set["coast"]
+        lines = [note, "coast test: " + (
+            "none" if not coast else
+            "both ways" if coast.get("both") else "one way")]
+        for i, line in enumerate(lines):
+            sc.blit(self.f_lbl.render(line, True, (130, 134, 165)),
+                    (x, 486 + i * 18))
+
+    def _modal_dyno(self, sc):
+        mw, mh = 860, 470
+        mx, my = (W - mw) // 2, (H - mh) // 2
+        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
+        sc.blit(self.f_mh.render("Dyno setup", True, WHITE), (mx + 24, my + 16))
+        self.modal_rects = {}
+        s = self.dyno_set
+        rows = [
+            ("weight_kg", "Weight as driven", "truck, fuel, load and people",
+             "not set" if not s["weight_kg"] else "%d kg" % s["weight_kg"],
+             (-100, -10, 10, 100)),
+            ("drive_loss_pct", "Drive loss", "0 shows power at the wheels",
+             "%d %%" % s["drive_loss_pct"], (-1, 1)),
+            ("speed_pct", "True speed / ECU speed", "check against a GPS",
+             "%.1f %%" % s["speed_pct"], (-0.5, 0.5))]
+        for i, (name, label, hint, value, steps) in enumerate(rows):
+            y = my + 72 + i * 78
+            sc.blit(self.f_mb.render(label, True, WHITE), (mx + 24, y + 4))
+            sc.blit(self.f_small.render(hint, True, (130, 134, 165)),
+                    (mx + 24, y + 32))
+            left = [n for n in steps if n < 0]
+            bx = mx + 520 - 84 * len(left)
+            for step in left:
+                rect = pygame.Rect(bx, y, 76, 56)
+                self._button(sc, rect, (30, 32, 50), "%g" % step)
+                self.modal_rects[(name, step)] = rect
+                bx += 84
+            text = self.f_mb.render(value, True, Y_LIT if value == "not set" else CYAN)
+            sc.blit(text, (mx + 582 - text.get_width() // 2, y + 15))
+            bx = mx + 652
+            for step in steps[len(left):]:
+                rect = pygame.Rect(bx, y, 76, 56)
+                self._button(sc, rect, (30, 32, 50), "+%g" % step)
+                self.modal_rects[(name, step)] = rect
+                bx += 84
+        y = my + 312
+        sc.blit(self.f_mb.render("Road losses", True, WHITE), (mx + 24, y + 4))
+        coast = s["coast"]
+        if coast:
+            v = 80 / 3.6
+            text = "%s. Slows by %.2f m/s2 at 80 km/h" % (
+                "Measured both ways" if coast.get("both") else
+                "Measured one way: do the other way too",
+                coast["a"] + coast["b"] * v * v)
+        else:
+            text = "Not measured. Power reads low until it is"
+        sc.blit(self.f_small.render(text, True, (130, 134, 165) if coast else WARN_C),
+                (mx + 24, y + 32))
+        rect = pygame.Rect(mx + 652, y, 184, 56)
+        self._button(sc, rect, (0, 86, 150), "COAST TEST")
+        self.modal_rects["coast"] = rect
+        if coast:
+            rect = pygame.Rect(mx + 520, y, 120, 56)
+            self._button(sc, rect, (52, 38, 20), "FORGET")
+            self.modal_rects["forget"] = rect
+        rect = pygame.Rect(mx + 652, my + mh - 70, 184, 52)
+        self._button(sc, rect, (0, 110, 50), "DONE")
+        self.modal_rects["done"] = rect
+
     # ---- status bar -----------------------------------------------------
     def _draw_status(self, sc, state):
         pygame.draw.rect(sc, (4, 4, 9), (0, STATUS_Y, W, H - STATUS_Y))
@@ -1522,6 +1899,8 @@ class Dashboard:
             self._modal_drive(sc)
         elif self.modal is Modal.KEYBOARD:
             self._modal_keyboard(sc)
+        elif self.modal is Modal.DYNO:
+            self._modal_dyno(sc)
         else:
             self._modal_connect(sc, state)
 
@@ -1834,7 +2213,8 @@ class Dashboard:
         pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
 
-        title = self.f_mh.render("Where should the log go?", True, WHITE)
+        title = self.f_mh.render("Where should the %s go?" % (
+            "dyno run" if self.drive_for == "dyno" else "log"), True, WHITE)
         sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 16))
         pygame.draw.line(sc, LINE, (mx + 20, my + 54), (mx + mw - 20, my + 54), 1)
 

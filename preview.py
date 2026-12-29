@@ -14,7 +14,7 @@ Controls in live mode
     space        pause / resume the engine simulation
     left/right   nudge RPM down / up while paused
     r            jump to the rev limiter so you can watch it flash
-    tab          cycle the gauge, map and raw pages
+    tab          cycle the gauge, map, dyno and raw pages
     s            save a PNG of the current frame
     esc / q      quit
 
@@ -169,6 +169,7 @@ def run_shots(args):
         ("map_smoke", 2350, D.Page.MAPS, D.Modal.NONE, D.ConnectionState.CONNECTED),
         ("map_driver", 2350, D.Page.MAPS, D.Modal.NONE, D.ConnectionState.CONNECTED),
         ("map_torque", 2350, D.Page.MAPS, D.Modal.NONE, D.ConnectionState.CONNECTED),
+        ("dyno", 2200, D.Page.DYNO, D.Modal.NONE, D.ConnectionState.CONNECTED),
         ("raw", 2200, D.Page.RAW, D.Modal.NONE, D.ConnectionState.DEMO),
         ("modal_power", 2200, D.Page.GAUGE, D.Modal.POWER, D.ConnectionState.CONNECTED),
         ("modal_connect", 2200, D.Page.GAUGE, D.Modal.CONNECT, D.ConnectionState.CONNECTED),
