@@ -61,11 +61,12 @@ GREEN_BTN = (0, 138, 62)
 RED_BTN = (186, 18, 40)
 BROWN_BTN = (140, 84, 10)
 
-G_LIT, G_DIM = (0, 232, 72), (14, 84, 84)
-Y_LIT, Y_DIM = (255, 214, 0), (74, 92, 84)
-R_LIT, R_DIM = (240, 24, 40), (84, 52, 98)
+G_LIT, G_DIM = (0, 232, 72), (6, 50, 30)
+Y_LIT, Y_DIM = (255, 214, 0), (58, 48, 10)
+R_LIT, R_DIM = (240, 24, 40), (64, 12, 26)
 
-# gauge page: a brighter blue of its own, light at the bottom
+# gauge page: midnight blue, with cards that run lighter towards the bottom
+NIGHT = (5, 11, 34)
 SKY_TOP, SKY_LOW = (6, 62, 178), (22, 128, 244)
 ICE = (120, 228, 255)
 
@@ -533,12 +534,13 @@ class Dashboard:
         Draw the gauge page's background and cards once. The cards are done
         at twice the size and scaled down so their corners are smooth.
         """
-        back = pygame.Surface((W, STATUS_Y), 0, self.screen)
+        blue = pygame.Surface((W, STATUS_Y), pygame.SRCALPHA)
         for y in range(STATUS_Y):
             f = y / float(STATUS_Y - 1)
-            back.fill([int(a + (b - a) * f) for a, b in zip(SKY_TOP, SKY_LOW)],
+            blue.fill([int(a + (b - a) * f) for a, b in zip(SKY_TOP, SKY_LOW)],
                       (0, y, W, 1))
         big = pygame.Surface((W * 2, STATUS_Y * 2), pygame.SRCALPHA)
+        shape = big.copy()
         self.cards = []
         cw = (W - 12) // CELL_COLS
         for i in range(8):
@@ -547,10 +549,16 @@ class Dashboard:
                                cw - 8, CELL_H - 6)
             self.cards.append(card)
             double = pygame.Rect(card.x * 2, card.y * 2, card.w * 2, card.h * 2)
+            pygame.draw.rect(shape, WHITE, double, border_radius=28)
             pygame.draw.rect(big, (4, 44, 140, 120), double, border_radius=28)
             pygame.draw.rect(big, (170, 226, 255, 120), double, 2, border_radius=28)
-        back.blit(pygame.transform.smoothscale(big, (W, STATUS_Y)), (0, 0))
-        self.g_back = back
+        blue.blit(pygame.transform.smoothscale(big, (W, STATUS_Y)), (0, 0))
+        # keep the blue inside the cards only
+        blue.blit(pygame.transform.smoothscale(shape, (W, STATUS_Y)), (0, 0),
+                  special_flags=pygame.BLEND_RGBA_MULT)
+        self.g_back = pygame.Surface((W, STATUS_Y), 0, self.screen)
+        self.g_back.fill(NIGHT)
+        self.g_back.blit(blue, (0, 0))
 
     # ---- comms ----------------------------------------------------------
     def _start_comms(self, timeout):
@@ -1203,7 +1211,7 @@ class Dashboard:
             pygame.draw.polygon(sc, lit_col if on else dim_col, seg["quad"])
             if on:
                 pygame.draw.line(sc, (255, 255, 255), seg["top"][0], seg["top"][1], 3)
-            pygame.draw.line(sc, SKY_TOP, seg["div"][0], seg["div"][1], 3)
+            pygame.draw.line(sc, NIGHT, seg["div"][0], seg["div"][1], 3)
 
         pygame.draw.lines(sc, WHITE, False, self.band_outline_top, 2)
         pygame.draw.lines(sc, WHITE, False, self.band_outline_bot, 2)
