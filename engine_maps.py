@@ -139,7 +139,8 @@ class EngineMap:
 
     def cell_lambda(self, r, c):
         """Smoke map only: lambda at this cell, from the air axis."""
-        return (self.x[c] / 10.0) / (STOICH_AFR * self.z[r][c] / 100.0)
+        fuel = STOICH_AFR * self.z[r][c] / 100.0
+        return self.x[c] / 10.0 / fuel if fuel > 0 else None
 
 
 def check_kind(kind, m):

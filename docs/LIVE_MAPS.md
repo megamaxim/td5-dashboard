@@ -61,6 +61,13 @@ way its tracks run. It relies on two things:
 The pedal's own tracks are logged as `pedal_1` to `pedal_3` and `pedal_supply` (PID 0x1B,
 bytes 3-10, taken as mV; not verified). `driver_pos` in a recording is the map position.
 
+## Colours
+
+The cells in use now are bright white, with the thickest outline on the one that counts
+most, and their rpm and column headings turn white too. The other cells run from green
+(least fuel in this map) through yellow to red (most fuel). Tap the smoke map for lambda:
+there red is 1.10 or richer and green is 1.60 or leaner, the same for every map.
+
 ## Volumetric efficiency
 
 `ve` in a recording, and the VE on the smoke page, is `air_mass_maf / air_mass_map` in %.

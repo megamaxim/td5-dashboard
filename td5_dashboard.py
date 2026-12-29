@@ -42,24 +42,44 @@ RPM_MIN, RPM_MAX = 600, 4400
 FLASH_HZ = 5.0
 
 # ---- palette ------------------------------------------------------------
-BG = (7, 7, 14)
-PANEL = (13, 13, 24)
-CELL = (10, 10, 21)
-LINE = (28, 28, 52)
-WHITE = (238, 240, 250)
-DIM = (74, 74, 104)
-DARK = (34, 34, 56)
+BG = (18, 78, 158)          # the blue everything sits on
+PANEL = (28, 94, 180)       # every other row, and buttons that are off
+CELL = (10, 58, 126)        # data cells
+FIELD = (6, 40, 94)         # text fields and other sunken boxes
+DIALOG = (20, 72, 146)
+KEY = (42, 112, 202)        # keys and tiles
+EDGE = (128, 178, 238)
+LINE = (84, 142, 214)
+WHITE = (255, 255, 255)
+BLACK = (10, 14, 24)
+SOFT = (222, 235, 253)      # ordinary text that is not a value
+LABEL = (192, 217, 250)     # names above values
+DIM = (170, 200, 240)       # units and hints
+DARK = (10, 48, 108)
+BLUE_BTN = (0, 112, 224)
+GREEN_BTN = (0, 138, 62)
+RED_BTN = (186, 18, 40)
+BROWN_BTN = (140, 84, 10)
 
-G_LIT, G_DIM = (0, 232, 72), (4, 24, 10)
-Y_LIT, Y_DIM = (240, 200, 0), (26, 21, 0)
-R_LIT, R_DIM = (240, 24, 40), (28, 3, 6)
+G_LIT, G_DIM = (0, 232, 72), (14, 84, 84)
+Y_LIT, Y_DIM = (255, 214, 0), (74, 92, 84)
+R_LIT, R_DIM = (240, 24, 40), (84, 52, 98)
 
-OK_C = (38, 185, 72)
-WARN_C = (200, 128, 0)
-ERR_C = (190, 32, 32)
-DEMO_C = (86, 86, 190)
-CYAN = (0, 198, 224)
-REC_C = (235, 45, 70)
+OK_C = (120, 245, 150)
+WARN_C = (255, 200, 80)
+ERR_C = (255, 140, 140)
+DEMO_C = (200, 200, 255)
+CYAN = (130, 235, 255)
+REC_C = (255, 130, 150)
+
+# the dyno chart is dark ink on white paper
+PAPER = (255, 255, 255)
+INK, INK_SOFT, RULE = (20, 28, 44), (84, 96, 118), (208, 215, 226)
+KW_INK, NM_INK = (214, 60, 0), (0, 92, 200)
+
+# map cells: green for low fuel or lean, through yellow, to red
+SCALE = [(0.0, (46, 184, 82)), (0.5, (255, 232, 72)), (1.0, (244, 78, 60))]
+RICH, LEAN = 1.10, 1.60     # lambda shown fully red and fully green
 
 # ---- band geometry ------------------------------------------------------
 BX0, BX1 = 44, 980          # left and right ends of the band
@@ -72,7 +92,6 @@ N_SEG = 20
 # ---- layout -------------------------------------------------------------
 LIGHT_CY, LIGHT_R = 48, 26
 LIGHT_XS = [130, 218, 306, 424, 512, 600, 718, 806, 894]
-BAND_LABEL_Y = 274          # RPM / speed overlay baseline
 CELL_Y0, CELL_H = 332, 98
 CELL_COLS = 4
 STATUS_Y = 532
@@ -119,6 +138,22 @@ def zone_colours(frac):
     if frac < 2.0 / 3.0:
         return Y_LIT, Y_DIM
     return R_LIT, R_DIM
+
+
+def scale_colour(share):
+    """Green to red for a share of 0 to 1."""
+    share = max(0.0, min(1.0, share))
+    for (a, low), (b, high) in zip(SCALE, SCALE[1:]):
+        if share <= b:
+            f = (share - a) / (b - a)
+            return tuple(int(x + (y - x) * f) for x, y in zip(low, high))
+    return SCALE[-1][1]
+
+
+def ink_on(colour):
+    """Black or white text, whichever shows better on this colour."""
+    r, g, b = colour
+    return BLACK if 0.299 * r + 0.587 * g + 0.114 * b > 130 else WHITE
 
 
 def rpm_fraction(rpm):
@@ -436,7 +471,12 @@ class Dashboard:
 
         self.f_huge = pick(78, True, mono)
         self.f_big = pick(42, True, mono)
-        self.f_cell = pick(34, True, mono)
+        self.f_rpm = pick(116, True, mono)
+        self.f_cell = pick(52, True, mono)
+        self.f_cname = pick(19, True, prop)
+        self.f_grid = pick(25, True, prop)
+        self.f_axis = pick(17, True, prop)
+        self.f_tag = pick(14, True, prop)
         self.f_row = pick(18, True, mono)
         self.f_lbl = pick(14, False, mono)
         self.f_small = pick(15, False, prop)
@@ -1053,16 +1093,16 @@ class Dashboard:
             sc.blit(self.logo, rect)
         else:
             cx, cy = W // 2, H // 2 - 28
-            pygame.draw.circle(sc, (16, 20, 34), (cx, cy), 142)
-            pygame.draw.circle(sc, (40, 120, 240), (cx, cy), 142, 5)
+            pygame.draw.circle(sc, DARK, (cx, cy), 142)
+            pygame.draw.circle(sc, (150, 205, 255), (cx, cy), 142, 5)
             t1 = self.f_splash.render("WYATT", True, WHITE)
             sc.blit(t1, (cx - t1.get_width() // 2, cy - 30))
-            t2 = self.f_sub.render("DS SOLUTIONS", True, (40, 120, 240))
+            t2 = self.f_sub.render("DS SOLUTIONS", True, (150, 205, 255))
             sc.blit(t2, (cx - t2.get_width() // 2, cy + 18))
 
         bar_w, bar_x, bar_y = 480, (W - 480) // 2, H - 62
         pygame.draw.rect(sc, DARK, (bar_x, bar_y, bar_w, 6), border_radius=3)
-        pygame.draw.rect(sc, (40, 120, 240),
+        pygame.draw.rect(sc, (150, 205, 255),
                          (bar_x, bar_y, max(6, int(bar_w * progress)), 6),
                          border_radius=3)
         lbl = self.f_small.render("TD5 Dashboard  v4.0", True, DIM)
@@ -1135,43 +1175,37 @@ class Dashboard:
                 pygame.draw.line(sc, (255, 255, 255), seg["top"][0], seg["top"][1], 3)
             pygame.draw.line(sc, BG, seg["div"][0], seg["div"][1], 3)
 
-        pygame.draw.lines(sc, (190, 196, 220), False, self.band_outline_top, 2)
-        pygame.draw.lines(sc, (190, 196, 220), False, self.band_outline_bot, 2)
-        pygame.draw.line(sc, (190, 196, 220),
+        pygame.draw.lines(sc, WHITE, False, self.band_outline_top, 2)
+        pygame.draw.lines(sc, WHITE, False, self.band_outline_bot, 2)
+        pygame.draw.line(sc, WHITE,
                          (BX0 + band_skew(BX0), band_top(BX0)),
                          (BX0, band_bottom(BX0)), 2)
-        pygame.draw.line(sc, (190, 196, 220),
+        pygame.draw.line(sc, WHITE,
                          (BX1, band_top(BX1)), (BX1, band_bottom(BX1)), 2)
 
     def _draw_rpm_speed(self, sc, data, frac):
         rpm = int(data.get("rpm") or 0)
         spd = int(data.get("speed") or 0)
 
+        text = self.f_rpm.render(str(rpm), True, WHITE)
+        cy = 266
+        # digits stay put: they are lined up on the right
+        box = text.get_rect(midright=(640, cy))
         if frac > 0.78:
-            rpm_col = R_LIT
-        elif frac > 0.44:
-            rpm_col = Y_LIT
-        else:
-            rpm_col = G_LIT
+            pygame.draw.rect(sc, R_LIT, (box.x - 10, 212, box.w + 20, 110),
+                             border_radius=10)
+        sc.blit(text, box)
+        sc.blit(self.f_mb.render("rpm", True, LABEL), (656, 286))
 
-        surf = self.f_huge.render(str(rpm), True, rpm_col)
-        sc.blit(surf, (382, BAND_LABEL_Y - 56))
-        lbl = self.f_lbl.render("RPM", True, DIM)
-        sc.blit(lbl, (382 + surf.get_width() + 10, BAND_LABEL_Y - 24))
-
-        surf2 = self.f_huge.render(str(spd), True, WHITE)
-        sc.blit(surf2, (716, BAND_LABEL_Y - 56))
-        lbl2 = self.f_lbl.render("km/h", True, DIM)
-        sc.blit(lbl2, (716 + surf2.get_width() + 10, BAND_LABEL_Y - 24))
-
-        pygame.draw.line(sc, LINE, (378, BAND_LABEL_Y + 10),
-                         (W - 40, BAND_LABEL_Y + 10), 1)
+        text = self.f_rpm.render(str(spd), True, WHITE)
+        sc.blit(text, text.get_rect(midright=(940, cy)))
+        sc.blit(self.f_mb.render("km/h", True, LABEL), (952, 286))
 
     def _draw_cells(self, sc, data):
         econ_unit = data.get("fuel_econ_unit") or ""
         cells = [
             ("COOLANT", fmt(data.get("coolant_temp"), "{:.0f}"), "C"),
-            ("BOOST", fmt(data.get("boost_bar"), "{:+.3f}"), "Bar"),
+            ("BOOST", fmt(data.get("boost_bar"), "{:+.2f}"), "bar"),
             ("BATTERY", fmt(data.get("battery"), "{:.1f}"), "V"),
             ("INJ QTY", fmt(data.get("inj_qty"), "{:.1f}"), "mg"),
             ("MAF", fmt(data.get("maf"), "{:.1f}"), "kg/h"),
@@ -1186,18 +1220,18 @@ class Dashboard:
             pygame.draw.rect(sc, CELL, (cx + 2, cy, cw - 4, CELL_H))
             pygame.draw.rect(sc, LINE, (cx + 2, cy, cw - 4, CELL_H), 1)
 
-            lab = self.f_lbl.render(label, True, DIM)
-            sc.blit(lab, (cx + 12, cy + 10))
+            lab = self.f_cname.render(label, True, LABEL)
+            sc.blit(lab, (cx + 12, cy + 7))
 
             val = self.f_cell.render(value, True, WHITE)
-            uni = self.f_lbl.render(unit, True, DIM) if unit else None
+            uni = self.f_cname.render(unit, True, LABEL) if unit else None
             uw = uni.get_width() + 7 if uni else 0
             vx = cx + cw - 14 - uw - val.get_width()
-            vy = cy + CELL_H - val.get_height() - 12
+            vy = cy + CELL_H - val.get_height() - 1
             sc.blit(val, (vx, vy))
             if uni:
                 sc.blit(uni, (cx + cw - 14 - uni.get_width(),
-                              cy + CELL_H - uni.get_height() - 14))
+                              cy + CELL_H - uni.get_height() - 11))
 
     # ---- map page -------------------------------------------------------
     def _draw_map_page(self, sc, data):
@@ -1222,47 +1256,55 @@ class Dashboard:
             for at in [lo, hi] + [a for a in table.x if lo < a < hi]:
                 for cell, share in table.weights(at, rpm).items():
                     using[cell] = max(share, using.get(cell, 0.0))
-        lit = LIMITER_INFO[kind.upper()][0] \
-            if data.get("limiter") == kind.upper() else (120, 132, 190)
         lam = kind == "smoke" and self.show_lambda
         per = 10.0 if kind == "smoke" else 100.0
 
         ncol, nrow = len(table.x), len(table.y)
         cw, ch = GRID_W / float(ncol), GRID_H / float(nrow)
-        font = self.f_row if cw >= 62 and ch >= 26 else self.f_lbl
-        lo = min(min(r) for r in table.z)
-        hi = max(max(r) for r in table.z)
+        font = self.f_grid if cw >= 70 and ch >= 28 else \
+            self.f_row if cw >= 52 and ch >= 22 else self.f_lbl
+        shown = [[table.cell_lambda(r, c) if lam else table.z[r][c] / 100.0
+                  for c in range(ncol)] for r in range(nrow)]
+        # Fuel is coloured across this map's own range, less than nothing
+        # (overrun) counting as nothing. Lambda keeps one scale for every
+        # map, so a colour always means the same mixture.
+        flat = [max(0.0, v) for row in shown for v in row if v is not None]
+        lo, hi = (LEAN, RICH) if lam else (min(flat), max(flat))
 
-        sc.blit(self.f_lbl.render("rpm", True, DIM), (12, 10))
+        def heading(text, on, box):
+            """Axis value, picked out in white where the engine is now."""
+            if on:
+                pygame.draw.rect(sc, WHITE, box, border_radius=4)
+            surf = self.f_axis.render(text, True, BLACK if on else WHITE)
+            sc.blit(surf, surf.get_rect(center=box.center))
+
+        sc.blit(self.f_axis.render("rpm", True, LABEL), (14, 7))
         for c, a in enumerate(table.x):
-            on = any(k[1] == c for k in using)
-            text = "%g" % round(a / per, 1) + ("%" if kind == "driver" else "")
-            head = self.f_lbl.render(text, True, WHITE if on else (130, 134, 165))
-            sc.blit(head, (GRID_X + (c + 0.5) * cw - head.get_width() / 2, 10))
+            heading("%g" % round(a / per, 1) + ("%" if kind == "driver" else ""),
+                    any(k[1] == c for k, w in using.items() if w > 0.005),
+                    pygame.Rect(round(GRID_X + c * cw), 4, int(cw) - 2, 26))
 
+        best = max(using.values(), default=0.0)
         for r, n in enumerate(table.y):
             y = GRID_Y + r * ch
-            on = any(k[0] == r for k in using)
-            head = self.f_lbl.render(str(n), True,
-                                     WHITE if on else (130, 134, 165))
-            sc.blit(head, (GRID_X - 12 - head.get_width(),
-                           y + (ch - head.get_height()) / 2))
+            heading(str(n), any(k[0] == r for k, w in using.items() if w > 0.005),
+                    pygame.Rect(4, round(y), GRID_X - 10, int(ch) - 2))
             for c in range(ncol):
                 share = using.get((r, c), 0.0)
-                heat = (table.z[r][c] - lo) / float(max(1, hi - lo))
-                base = (12 + 12 * heat, 22 + 34 * heat, 48 + 62 * heat)
-                mix = 0.25 + 0.75 * share if share > 0.005 else 0.0
-                fill = [int(b + (l * 0.72 - b) * mix) for b, l in zip(base, lit)]
+                value = shown[r][c]
+                heat = 0.0 if value is None else \
+                    (max(0.0, value) - lo) / float(hi - lo or 1)
                 rect = pygame.Rect(round(GRID_X + c * cw), round(y),
                                    int(cw) - 2, int(ch) - 2)
-                pygame.draw.rect(sc, fill, rect)
-                if mix:
-                    pygame.draw.rect(sc, WHITE, rect, 2)
-                text = "%.2f" % table.cell_lambda(r, c) if lam \
-                    else "%.1f" % (table.z[r][c] / 100.0)
-                surf = font.render(text, True, WHITE if mix else (176, 184, 212))
-                sc.blit(surf, (rect.centerx - surf.get_width() // 2,
-                               rect.centery - surf.get_height() // 2))
+                live = share > 0.005
+                pygame.draw.rect(sc, WHITE if live else
+                                 scale_colour(heat), rect)
+                if live:        # thickest round the cell that counts most
+                    pygame.draw.rect(sc, BLACK, rect, 5 if share == best else 3)
+                text = "--" if value is None else \
+                    "%.2f" % value if lam else "%.1f" % value
+                surf = font.render(text, True, BLACK)
+                sc.blit(surf, surf.get_rect(center=rect.center))
 
     def _draw_curve(self, sc, data, table, rpm):
         """The torque map is one row, so it reads better as a line."""
@@ -1278,59 +1320,72 @@ class Dashboard:
         def py(mg):
             return int(bottom - (bottom - top) * max(0.0, min(ymax, mg)) / ymax)
 
-        sc.blit(self.f_lbl.render("mg", True, DIM), (12, 10))
+        pygame.draw.rect(sc, FIELD, (left, top, right - left, bottom - top))
+        sc.blit(self.f_axis.render("mg", True, LABEL), (14, 7))
         for mg in range(0, int(ymax) + 1, 10):
             pygame.draw.line(sc, LINE, (left, py(mg)), (right, py(mg)), 1)
-            lab = self.f_lbl.render(str(mg), True, (130, 134, 165))
-            sc.blit(lab, (left - 12 - lab.get_width(), py(mg) - 8))
+            lab = self.f_axis.render(str(mg), True, WHITE)
+            sc.blit(lab, (left - 12 - lab.get_width(), py(mg) - 11))
         for n in range(500 * math.ceil(x0 / 500.0), x1 + 1, 500):
             pygame.draw.line(sc, LINE, (px(n), top), (px(n), bottom), 1)
-            lab = self.f_lbl.render(str(n), True, (130, 134, 165))
+            lab = self.f_axis.render(str(n), True, WHITE)
             sc.blit(lab, (min(px(n) - lab.get_width() // 2,
                               SIDE_X - 12 - lab.get_width()), bottom + 8))
 
         active = data.get("limiter") == "TORQUE"
         points = [(px(n), py(v / 100.0)) for n, v in zip(table.x, table.z[0])]
-        pygame.draw.lines(sc, Y_LIT if active else (150, 134, 60),
-                          False, points, 4 if active else 3)
+        pygame.draw.lines(sc, Y_LIT if active else SOFT,
+                          False, points, 6 if active else 4)
+        zs = [max(0, v) for v in table.z[0]]
+        low, span = min(zs), float(max(1, max(zs) - min(zs)))
         using = {c for _, c in table.weights(rpm)} if rpm is not None else set()
         for i, ((x, y), v) in enumerate(zip(points, table.z[0])):
             on = i in using
-            pygame.draw.circle(sc, WHITE if on else (150, 134, 60), (x, y), 5)
-            lab = self.f_lbl.render("%.1f" % (v / 100.0), True,
-                                    WHITE if on else (176, 184, 212))
+            pygame.draw.circle(sc, FIELD, (x, y), 9)
+            pygame.draw.circle(sc, WHITE if on else
+                               scale_colour((max(0, v) - low) / span), (x, y), 7)
+            lab = self.f_axis.render("%.1f" % (v / 100.0), True,
+                                     BLACK if on else WHITE)
             before = points[i - 1][1] if i else y
             after = points[i + 1][1] if i + 1 < len(points) else y
             lx = x - lab.get_width() // 2
             if y - before > 25 and (after - y > 25 or i + 1 == len(points)):
-                lx, ly = x + 10, y - 18         # falling steeply: to the right
+                lx, ly = x + 12, y - 30         # falling steeply: to the right
             elif y - before > 25 and y - after > 25:
                 ly = y + 11                     # bottom of a dip
             else:                               # close together: alternate
-                ly = y - 25 if i % 2 == 0 else y + 11
-            sc.blit(lab, (min(lx, SIDE_X - 6 - lab.get_width()), ly))
+                ly = y - 32 if i % 2 == 0 else y + 13
+            at = (min(lx, SIDE_X - 10 - lab.get_width()), ly)
+            if on:
+                pygame.draw.rect(sc, WHITE, (at[0] - 5, at[1] - 1,
+                                             lab.get_width() + 10,
+                                             lab.get_height() + 2), border_radius=4)
+            sc.blit(lab, at)
 
         if rpm is None:
             return
         x = px(rpm)
-        pygame.draw.line(sc, (150, 158, 190), (x, top), (x, bottom), 1)
+        pygame.draw.line(sc, SOFT, (x, top), (x, bottom), 1)
         pygame.draw.circle(sc, Y_LIT, (x, py(table.lookup(rpm) / 100.0)), 9)
         iq = data.get("inj_qty")
         if iq is not None:
-            pygame.draw.circle(sc, BG, (x, py(iq)), 11)
+            pygame.draw.circle(sc, BLACK, (x, py(iq)), 11)
             pygame.draw.circle(sc, WHITE, (x, py(iq)), 8)
         pygame.draw.circle(sc, WHITE, (left + 14, bottom - 48), 7)
-        sc.blit(self.f_small.render("injected now", True, (176, 184, 212)),
+        sc.blit(self.f_small.render("injected now", True, SOFT),
                 (left + 28, bottom - 57))
         pygame.draw.circle(sc, Y_LIT, (left + 14, bottom - 24), 7)
-        sc.blit(self.f_small.render("limit now", True, (176, 184, 212)),
+        sc.blit(self.f_small.render("limit now", True, SOFT),
                 (left + 28, bottom - 33))
 
     def _draw_map_side(self, sc, data, kind, x, rpm):
         table, check = self.maps[kind], self.checks[kind]
         colour, text = LIMITER_INFO.get(data.get("limiter"), (DIM, "--"))
-        sc.blit(self.f_lbl.render("FUEL SET BY", True, (130, 134, 165)), (SIDE_X, 10))
-        sc.blit(self.f_mh.render(text, True, colour), (SIDE_X, 26))
+        sc.blit(self.f_tag.render("FUEL SET BY", True, LABEL), (SIDE_X, 8))
+        name = self.f_mb.render(text, True, ink_on(colour))
+        pygame.draw.rect(sc, colour, (SIDE_X, 28, name.get_width() + 20, 31),
+                         border_radius=5)
+        sc.blit(name, (SIDE_X + 10, 31))
 
         iq = data.get("inj_qty")
         reported = data.get({"smoke": "smoke_limit", "driver": "driver_demand",
@@ -1363,7 +1418,7 @@ class Dashboard:
         sc.blit(hz, (W - 12 - hz.get_width(), 10))
         y = 64
         for label, value, unit in rows:
-            sc.blit(self.f_lbl.render(label, True, (130, 134, 165)), (SIDE_X, y))
+            sc.blit(self.f_tag.render(label, True, LABEL), (SIDE_X, y - 1))
             val = self.f_mh.render(value, True, WHITE)
             sc.blit(val, (SIDE_X, y + 14))
             if unit:
@@ -1371,7 +1426,7 @@ class Dashboard:
                         (SIDE_X + val.get_width() + 7, y + 27))
             y += 49
         if kind == "smoke":         # beside the air mass it belongs to
-            sc.blit(self.f_lbl.render("VE", True, (130, 134, 165)), (SIDE_X + 122, 113))
+            sc.blit(self.f_tag.render("VE", True, LABEL), (SIDE_X + 122, 112))
             val = self.f_mh.render(fmt(data.get("ve"), "{:.0f}"), True, WHITE)
             sc.blit(val, (SIDE_X + 122, 127))
             sc.blit(self.f_lbl.render("%", True, DIM),
@@ -1399,10 +1454,10 @@ class Dashboard:
 
         rect = self.r_template
         warn = self.showing_unsaved or self.template is None
-        pygame.draw.rect(sc, (22, 24, 40), rect, border_radius=5)
-        pygame.draw.rect(sc, WARN_C if warn else (64, 70, 104), rect,
+        pygame.draw.rect(sc, KEY, rect, border_radius=5)
+        pygame.draw.rect(sc, WARN_C if warn else EDGE, rect,
                          2 if warn else 1, border_radius=5)
-        sc.blit(self.f_lbl.render("TEMPLATE", True, (130, 134, 165)),
+        sc.blit(self.f_tag.render("TEMPLATE", True, LABEL),
                 (rect.x + 10, rect.y + 6))
         name = "NOT SAVED" if self.showing_unsaved else self.template or "none"
         sc.blit(self.f_btn.render(name if len(name) < 19 else name[:17] + "..",
@@ -1412,13 +1467,13 @@ class Dashboard:
         for name, rect in self.r_tabs.items():
             chosen = name == kind
             setting = data.get("limiter") == name.upper()
-            pygame.draw.rect(sc, (0, 70, 130) if chosen else (22, 24, 40),
+            pygame.draw.rect(sc, WHITE if chosen else KEY,
                              rect, border_radius=5)
             pygame.draw.rect(sc, LIMITER_INFO[name.upper()][0] if setting
-                             else (64, 70, 104), rect, 4 if setting else 1,
+                             else EDGE, rect, 4 if setting else 1,
                              border_radius=5)
             lab = self.f_lbl.render(name.upper(), True,
-                                    WHITE if chosen or setting else (176, 184, 212))
+                                    BLACK if chosen else WHITE)
             sc.blit(lab, (rect.centerx - lab.get_width() // 2,
                           rect.centery - lab.get_height() // 2))
 
@@ -1457,9 +1512,9 @@ class Dashboard:
             vcol = WHITE if value is not None else DIM
 
             ty = y + 9
-            sc.blit(self.f_row.render(name[:22], True, (150, 158, 190)), (12, ty))
+            sc.blit(self.f_row.render(name[:22], True, SOFT), (12, ty))
             sc.blit(self.f_row.render("0x%02X" % sd.pid, True, DIM), (196, ty))
-            sc.blit(self.f_row.render(sd.formula_text[:32], True, (90, 96, 130)),
+            sc.blit(self.f_row.render(sd.formula_text[:32], True, LABEL),
                     (262, ty))
             sc.blit(self.f_row.render(fmt(value, "{:.3f}"), True, vcol), (546, ty))
             sc.blit(self.f_row.render("--" if raw is None else str(raw), True, CYAN),
@@ -1573,7 +1628,7 @@ class Dashboard:
                 self.dyno_set["coast"] = None
 
     DYNO_X, DYNO_Y, DYNO_W, DYNO_H = 58, 44, 690, 430
-    KW_C, NM_C = (255, 120, 40), CYAN
+    KW_C, NM_C = (255, 186, 110), CYAN     # beside the chart, on blue
 
     def _draw_dyno_page(self, sc, data):
         state = self.dyno.state
@@ -1606,7 +1661,7 @@ class Dashboard:
                                (578, data.get("speed"), "km/h")):
             text = self.f_huge.render(fmt(value, "{:.0f}"), True, WHITE)
             sc.blit(text, (x - text.get_width() // 2, 250))
-            text = self.f_mb.render(unit, True, (130, 134, 165))
+            text = self.f_mb.render(unit, True, LABEL)
             sc.blit(text, (x - text.get_width() // 2, 344))
         frac = rpm_fraction(rpm)
         pygame.draw.rect(sc, DARK, (58, 420, 690, 26), border_radius=5)
@@ -1619,15 +1674,17 @@ class Dashboard:
         run, ref = self.dyno_run, self.dyno_ref
         if ref is run:
             ref = None
+        pygame.draw.rect(sc, PAPER, (4, 4, SIDE_X - 18, STATUS_Y - 10),
+                         border_radius=8)
         shown = [r for r in (ref, run) if r]
         if not shown:
-            text = self.f_mh.render("No run yet", True, WHITE)
+            text = self.f_mh.render("No run yet", True, INK)
             sc.blit(text, (404 - text.get_width() // 2, 190))
             steps = ["1  SETUP: enter the weight as driven",
                      "2  SETUP: COAST TEST, once each way",
                      "3  START RUN, then full throttle in 3rd"]
             for i, line in enumerate(steps):
-                sc.blit(self.f_mb.render(line, True, (150, 158, 190)),
+                sc.blit(self.f_mb.render(line, True, INK_SOFT),
                         (190, 246 + i * 36))
             return
         lo = min(r["points"][0]["rpm"] for r in shown) // 500 * 500
@@ -1638,38 +1695,37 @@ class Dashboard:
         def px(n):
             return x0 + (n - lo) * w / float(hi - lo)
 
-        pygame.draw.rect(sc, CELL, (x0, y0, w, h))
         for n in range(int(lo), int(hi) + 1, 500):
-            pygame.draw.line(sc, LINE, (px(n), y0), (px(n), y0 + h))
-            text = self.f_lbl.render(str(n), True, (130, 134, 165))
+            pygame.draw.line(sc, RULE, (px(n), y0), (px(n), y0 + h))
+            text = self.f_axis.render(str(n), True, INK)
             sc.blit(text, (px(n) - text.get_width() // 2, y0 + h + 6))
         for i in range(6):
             y = y0 + h - h * i / 5.0
-            pygame.draw.line(sc, LINE, (x0, y), (x0 + w, y))
-            text = self.f_lbl.render("%.0f" % (kw_top * i / 5), True, self.KW_C)
-            sc.blit(text, (x0 - text.get_width() - 7, y - 8))
-            text = self.f_lbl.render("%.0f" % (nm_top * i / 5), True, self.NM_C)
-            sc.blit(text, (x0 + w + 7, y - 8))
-        sc.blit(self.f_btn.render("kW", True, self.KW_C), (x0 - 32, 14))
-        text = self.f_btn.render("Nm", True, self.NM_C)
+            pygame.draw.line(sc, RULE, (x0, y), (x0 + w, y))
+            text = self.f_axis.render("%.0f" % (kw_top * i / 5), True, KW_INK)
+            sc.blit(text, (x0 - text.get_width() - 7, y - 11))
+            text = self.f_axis.render("%.0f" % (nm_top * i / 5), True, NM_INK)
+            sc.blit(text, (x0 + w + 7, y - 11))
+        sc.blit(self.f_axis.render("kW", True, KW_INK), (x0 - 32, 14))
+        text = self.f_axis.render("Nm", True, NM_INK)
         sc.blit(text, (x0 + w + 7, 14))
         for r in shown:
-            for name, scale, colour in (("kw", kw_top, self.KW_C),
-                                        ("nm", nm_top, self.NM_C)):
+            for name, scale, colour in (("kw", kw_top, KW_INK),
+                                        ("nm", nm_top, NM_INK)):
                 line = [(px(p["rpm"]), y0 + h - h * max(0, p[name]) / scale)
                         for p in r["points"]]
                 if r is ref and run:
-                    dim = tuple(int(c * 0.6) for c in colour)
+                    pale = tuple(int(v + (255 - v) * 0.4) for v in colour)
                     for a, b in list(zip(line, line[1:]))[::2]:
-                        pygame.draw.line(sc, dim, a, b, 3)
+                        pygame.draw.line(sc, pale, a, b, 3)
                 else:
-                    pygame.draw.lines(sc, colour, False, line, 4)
+                    pygame.draw.lines(sc, colour, False, line, 5)
         r = run or ref
         where = "At the flywheel (estimated)" if r["flywheel"] else "At the wheels"
         if not r["losses"]:
-            where, colour = where + "   NO COAST TEST: reads low", WARN_C
+            where, colour = where + "   NO COAST TEST: reads low", (176, 84, 0)
         else:
-            colour = (150, 158, 190)
+            colour = INK
         if r["runs"] == 2:
             where += "   average of 2 runs"
         text = self.f_btn.render(where, True, colour)
@@ -1689,10 +1745,10 @@ class Dashboard:
                     ("LOWEST LAMBDA", fmt(run["min_lambda"], "{:.2f}"), "", WHITE),
                     ("MOST BOOST", fmt(run["max_boost"], "{:.2f}"), "bar", WHITE)]
             for label, value, unit, colour in rows:
-                sc.blit(self.f_lbl.render(label, True, (130, 134, 165)), (x, y))
+                sc.blit(self.f_tag.render(label, True, LABEL), (x, y))
                 text = self.f_mh.render(value, True, colour)
                 sc.blit(text, (x, y + 15))
-                sc.blit(self.f_btn.render(unit, True, (150, 158, 190)),
+                sc.blit(self.f_btn.render(unit, True, SOFT),
                         (x + text.get_width() + 7, y + 25))
                 y += 52
         if run and self.dyno_run and self.dyno_ref and \
@@ -1715,14 +1771,14 @@ class Dashboard:
         kept = self.dyno_run is not None and self.dyno_ref is self.dyno_run
         buttons = [
             ("start", (x, 306, w, 64), "CANCEL" if busy else "START RUN",
-             (110, 24, 34) if busy else (0, 110, 50), True),
+             RED_BTN if busy else GREEN_BTN, True),
             ("both", (x, 378, half, 46), "AVERAGE",
-             (0, 60, 120), has and self.dyno_last is not None),
+             BLUE_BTN, has and self.dyno_last is not None),
             ("compare", (x + half + 6, 378, half, 46), "KEPT" if kept else "COMPARE",
-             (0, 100, 90) if kept else (0, 60, 120), has),
-            ("usb", (x, 430, half, 46), "TO USB", (0, 60, 120),
+             (0, 130, 120) if kept else BLUE_BTN, has),
+            ("usb", (x, 430, half, 46), "TO USB", BLUE_BTN,
              has and self.dyno_saved is not None),
-            ("setup", (x + half + 6, 430, half, 46), "SETUP", (0, 60, 120),
+            ("setup", (x + half + 6, 430, half, 46), "SETUP", BLUE_BTN,
              not busy)]
         self.dyno_rects = {}
         for name, box, label, fill, live in buttons:
@@ -1741,13 +1797,13 @@ class Dashboard:
             "none" if not coast else
             "both ways" if coast.get("both") else "one way")]
         for i, line in enumerate(lines):
-            sc.blit(self.f_lbl.render(line, True, (130, 134, 165)),
+            sc.blit(self.f_tag.render(line, True, LABEL),
                     (x, 486 + i * 18))
 
     def _modal_dyno(self, sc):
         mw, mh = 860, 470
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
         sc.blit(self.f_mh.render("Dyno setup", True, WHITE), (mx + 24, my + 16))
         self.modal_rects = {}
@@ -1763,13 +1819,13 @@ class Dashboard:
         for i, (name, label, hint, value, steps) in enumerate(rows):
             y = my + 72 + i * 78
             sc.blit(self.f_mb.render(label, True, WHITE), (mx + 24, y + 4))
-            sc.blit(self.f_small.render(hint, True, (130, 134, 165)),
+            sc.blit(self.f_small.render(hint, True, LABEL),
                     (mx + 24, y + 32))
             left = [n for n in steps if n < 0]
             bx = mx + 520 - 84 * len(left)
             for step in left:
                 rect = pygame.Rect(bx, y, 76, 56)
-                self._button(sc, rect, (30, 32, 50), "%g" % step)
+                self._button(sc, rect, KEY, "%g" % step)
                 self.modal_rects[(name, step)] = rect
                 bx += 84
             text = self.f_mb.render(value, True, Y_LIT if value == "not set" else CYAN)
@@ -1777,7 +1833,7 @@ class Dashboard:
             bx = mx + 652
             for step in steps[len(left):]:
                 rect = pygame.Rect(bx, y, 76, 56)
-                self._button(sc, rect, (30, 32, 50), "+%g" % step)
+                self._button(sc, rect, KEY, "+%g" % step)
                 self.modal_rects[(name, step)] = rect
                 bx += 84
         y = my + 312
@@ -1791,22 +1847,22 @@ class Dashboard:
                 coast["a"] + coast["b"] * v * v)
         else:
             text = "Not measured. Power reads low until it is"
-        sc.blit(self.f_small.render(text, True, (130, 134, 165) if coast else WARN_C),
+        sc.blit(self.f_small.render(text, True, LABEL if coast else WARN_C),
                 (mx + 24, y + 32))
         rect = pygame.Rect(mx + 652, y, 184, 56)
-        self._button(sc, rect, (0, 86, 150), "COAST TEST")
+        self._button(sc, rect, BLUE_BTN, "COAST TEST")
         self.modal_rects["coast"] = rect
         if coast:
             rect = pygame.Rect(mx + 520, y, 120, 56)
-            self._button(sc, rect, (52, 38, 20), "FORGET")
+            self._button(sc, rect, BROWN_BTN, "FORGET")
             self.modal_rects["forget"] = rect
         rect = pygame.Rect(mx + 652, my + mh - 70, 184, 52)
-        self._button(sc, rect, (0, 110, 50), "DONE")
+        self._button(sc, rect, GREEN_BTN, "DONE")
         self.modal_rects["done"] = rect
 
     # ---- status bar -----------------------------------------------------
     def _draw_status(self, sc, state):
-        pygame.draw.rect(sc, (4, 4, 9), (0, STATUS_Y, W, H - STATUS_Y))
+        pygame.draw.rect(sc, DARK, (0, STATUS_Y, W, H - STATUS_Y))
         pygame.draw.line(sc, LINE, (0, STATUS_Y), (W, STATUS_Y), 1)
 
         info = {
@@ -1849,11 +1905,11 @@ class Dashboard:
         recording = self.logger.recording
         buttons = [
             ("STOP" if recording else "RECORD",
-             (150, 0, 20) if recording else (54, 10, 18),
-             (240, 40, 60) if recording else (150, 40, 60), "rec"),
-            ("PAGE", (0, 46, 92), (0, 110, 190), "page"),
-            ("CONNECT", (0, 40, 104), (0, 96, 190), "conn"),
-            ("POWER", (84, 0, 14), (190, 28, 40), "pwr"),
+             RED_BTN if recording else (120, 26, 56),
+             (240, 40, 60) if recording else (255, 150, 160), "rec"),
+            ("PAGE", BLUE_BTN, EDGE, "page"),
+            ("CONNECT", BLUE_BTN, EDGE, "conn"),
+            ("POWER", RED_BTN, (255, 150, 160), "pwr"),
         ]
         x = btn_x0
         for label, fill, edge, key in buttons:
@@ -1868,7 +1924,7 @@ class Dashboard:
             tx = x + (bw - text.get_width()) // 2
             if key == "rec":
                 dot_x = x + 13
-                pygame.draw.circle(sc, (255, 70, 90) if recording else (170, 50, 70),
+                pygame.draw.circle(sc, (255, 70, 90) if recording else (255, 110, 130),
                                    (dot_x, cy), 6)
                 tx = x + 26 + (bw - 26 - text.get_width()) // 2
             sc.blit(text, (tx, cy - text.get_height() // 2))
@@ -1885,7 +1941,7 @@ class Dashboard:
     # ---- modals ---------------------------------------------------------
     def _draw_modal(self, sc, state):
         shade = pygame.Surface((W, H), pygame.SRCALPHA)
-        shade.fill((0, 0, 0, 205))
+        shade.fill((4, 24, 60, 200))
         sc.blit(shade, (0, 0))
         if self.modal is Modal.POWER:
             self._modal_power(sc)
@@ -1913,7 +1969,7 @@ class Dashboard:
     def _modal_power(self, sc):
         mw, mh = 380, 256
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
         title = self.f_mh.render("Power Options", True, WHITE)
         sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 14))
@@ -1923,9 +1979,9 @@ class Dashboard:
         r_shut = pygame.Rect(mx + mw - 178, my + 66, 160, 46)
         r_net = pygame.Rect(mx + 18, my + 120, mw - 36, 44)
         r_cancel = pygame.Rect(mx + 18, my + 170, mw - 36, 38)
-        self._button(sc, r_close, (112, 56, 0), "Close App")
-        self._button(sc, r_shut, (120, 0, 16), "Shutdown Pi")
-        self._button(sc, r_net, (0, 60, 130), "WiFi / Network")
+        self._button(sc, r_close, BROWN_BTN, "Close App")
+        self._button(sc, r_shut, RED_BTN, "Shutdown Pi")
+        self._button(sc, r_net, BLUE_BTN, "WiFi / Network")
         self._button(sc, r_cancel, DARK, "Cancel", DIM)
         self.modal_rects = {"close": r_close, "shutdown": r_shut,
                             "network": r_net, "cancel": r_cancel}
@@ -1942,9 +1998,9 @@ class Dashboard:
         "__cancel__": "cancel", "__save__": "SAVE",
     }
     EDIT_FILLS = {
-        "__back__": (52, 38, 20), "__clear__": (52, 38, 20),
-        "__reset__": (30, 36, 56), "__cancel__": (48, 24, 28),
-        "__save__": (0, 110, 50),
+        "__back__": BROWN_BTN, "__clear__": BROWN_BTN,
+        "__reset__": KEY, "__cancel__": RED_BTN,
+        "__save__": GREEN_BTN,
     }
 
     def _modal_formula(self, sc, data):
@@ -1956,7 +2012,7 @@ class Dashboard:
 
         mw, mh = 900, 490
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
 
         head = self.f_mh.render("Scaling  —  %s" % sd.label, True, WHITE)
@@ -1969,8 +2025,8 @@ class Dashboard:
 
         # formula being typed
         field = pygame.Rect(mx + 20, my + 76, mw - 40, 46)
-        pygame.draw.rect(sc, (6, 6, 14), field, border_radius=6)
-        pygame.draw.rect(sc, (0, 96, 180), field, 2, border_radius=6)
+        pygame.draw.rect(sc, FIELD, field, border_radius=6)
+        pygame.draw.rect(sc, EDGE, field, 2, border_radius=6)
         shown = self.edit_text or "raw"
         txt = self.f_mb.render(shown, True, WHITE if self.edit_text else DIM)
         sc.blit(txt, (field.x + 12, field.y + (field.h - txt.get_height()) // 2))
@@ -1983,7 +2039,7 @@ class Dashboard:
         raw = data.get(name + "_raw")
         value, err = self._preview_formula(raw)
         pv = pygame.Rect(mx + 20, my + 128, mw - 40, 40)
-        pygame.draw.rect(sc, (10, 10, 20), pv, border_radius=6)
+        pygame.draw.rect(sc, FIELD, pv, border_radius=6)
         if err:
             msg = self.f_small.render(err[:70], True, ERR_C)
             sc.blit(msg, (pv.x + 12, pv.y + 12))
@@ -2006,9 +2062,9 @@ class Dashboard:
             ky = start_y + r * (kh + gap)
             for key in row:
                 rect = pygame.Rect(kx, ky, kw, kh)
-                fill = self.EDIT_FILLS.get(key, (30, 32, 50))
+                fill = self.EDIT_FILLS.get(key, KEY)
                 pygame.draw.rect(sc, fill, rect, border_radius=6)
-                pygame.draw.rect(sc, (62, 64, 92), rect, 1, border_radius=6)
+                pygame.draw.rect(sc, EDGE, rect, 1, border_radius=6)
                 label = self.EDIT_LABELS.get(key, key)
                 font = self.f_mh if len(label) <= 3 else self.f_mb
                 glyph = font.render(label, True, WHITE)
@@ -2021,7 +2077,7 @@ class Dashboard:
     def _modal_network(self, sc):
         mw, mh = 720, 500
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
 
         head = self.f_mh.render("Network", True, WHITE)
@@ -2030,8 +2086,8 @@ class Dashboard:
         # ---- what we are on, and crucially the address to SSH to ----
         st = self.net_status or {}
         panel = pygame.Rect(mx + 18, my + 48, mw - 36, 74)
-        pygame.draw.rect(sc, (8, 14, 26), panel, border_radius=7)
-        pygame.draw.rect(sc, (0, 72, 140), panel, 1, border_radius=7)
+        pygame.draw.rect(sc, FIELD, panel, border_radius=7)
+        pygame.draw.rect(sc, EDGE, panel, 1, border_radius=7)
 
         connected = bool(st.get("ssid"))
         dot = OK_C if connected else ERR_C
@@ -2083,9 +2139,9 @@ class Dashboard:
                 rect = pygame.Rect(mx + 18, ry, mw - 36, row_h)
                 active = entry["active"]
                 absent = entry.get("absent", False)
-                pygame.draw.rect(sc, (10, 30, 20) if active else (20, 20, 34),
+                pygame.draw.rect(sc, GREEN_BTN if active else KEY,
                                  rect, border_radius=6)
-                pygame.draw.rect(sc, OK_C if active else (56, 56, 84),
+                pygame.draw.rect(sc, OK_C if active else EDGE,
                                  rect, 1, border_radius=6)
 
                 # signal strength as four bars
@@ -2093,7 +2149,7 @@ class Dashboard:
                 bars = 0 if absent else max(1, min(4, entry["signal"] // 25 + 1))
                 for b in range(4):
                     h = 4 + b * 4
-                    col = (WHITE if b < bars else (46, 46, 70))
+                    col = (WHITE if b < bars else (70, 120, 190))
                     pygame.draw.rect(sc, col, (bx + b * 6, by - h, 4, h))
 
                 name = entry["ssid"]
@@ -2121,9 +2177,9 @@ class Dashboard:
                 if entry["saved"] and not active:
                     fx = pygame.Rect(rect.right - 46, rect.y + 8,
                                      32, row_h - 16)
-                    pygame.draw.rect(sc, (46, 22, 26), fx, border_radius=5)
-                    pygame.draw.rect(sc, (120, 50, 60), fx, 1, border_radius=5)
-                    g = self.f_mb.render("x", True, (230, 150, 160))
+                    pygame.draw.rect(sc, RED_BTN, fx, border_radius=5)
+                    pygame.draw.rect(sc, EDGE, fx, 1, border_radius=5)
+                    g = self.f_mb.render("x", True, WHITE)
                     sc.blit(g, (fx.centerx - g.get_width() // 2,
                                 fx.centery - g.get_height() // 2))
                     self.forget_rects.append((entry["ssid"], fx))
@@ -2144,7 +2200,7 @@ class Dashboard:
         by = my + mh - 58
         r_scan = pygame.Rect(mx + 18, by, bw, bh)
         r_close = pygame.Rect(mx + mw - 18 - bw, by, bw, bh)
-        self._button(sc, r_scan, (0, 52, 124), "Rescan")
+        self._button(sc, r_scan, BLUE_BTN, "Rescan")
         self._button(sc, r_close, DARK, "Close", DIM)
         self.modal_rects = {"rescan": r_scan, "cancel": r_close}
 
@@ -2154,14 +2210,14 @@ class Dashboard:
     def _modal_templates(self, sc):
         mw, mh = 680, 440
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
         title = self.f_mh.render("Map templates", True, WHITE)
         sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 14))
         pygame.draw.line(sc, LINE, (mx + 20, my + 52), (mx + mw - 20, my + 52), 1)
 
         text = self.map_msg or "Read the maps from the ECU, then save them."
-        colour = WARN_C if self.map_busy or self.showing_unsaved else (176, 184, 212)
+        colour = WARN_C if self.map_busy or self.showing_unsaved else SOFT
         sc.blit(self.f_small.render(text[:74], True, colour), (mx + 24, my + 62))
 
         self.template_rects = []
@@ -2174,12 +2230,12 @@ class Dashboard:
         for name, when in rows:
             rect = pygame.Rect(mx + 20, y, mw - 40, 54)
             on = name == self.template and not self.showing_unsaved
-            pygame.draw.rect(sc, (0, 52, 96) if on else (22, 24, 40), rect,
+            pygame.draw.rect(sc, BLUE_BTN if on else KEY, rect,
                              border_radius=7)
-            pygame.draw.rect(sc, (0, 120, 210) if on else (60, 64, 94), rect, 1,
+            pygame.draw.rect(sc, WHITE if on else EDGE, rect, 1,
                              border_radius=7)
             sc.blit(self.f_mb.render(name, True, WHITE), (rect.x + 16, rect.y + 7))
-            sc.blit(self.f_small.render("saved %s" % when, True, (130, 134, 165)),
+            sc.blit(self.f_small.render("saved %s" % when, True, LABEL),
                     (rect.x + 16, rect.y + 31))
             if on:
                 tag = self.f_btn.render("IN USE", True, OK_C)
@@ -2196,12 +2252,12 @@ class Dashboard:
         read = pygame.Rect(mx + 20, by, 218, bh)
         save = pygame.Rect(mx + 248, by, 262, bh)
         close = pygame.Rect(mx + 520, by, mw - 540, bh)
-        self._button(sc, read, DARK if self.map_busy else (0, 60, 130),
+        self._button(sc, read, DARK if self.map_busy else BLUE_BTN,
                      "Reading..." if self.map_busy else "Read from ECU")
         if not self.map_busy:
             self.modal_rects["read"] = read
         if self.unsaved and not self.map_busy:
-            self._button(sc, save, (0, 110, 50), "Save as template")
+            self._button(sc, save, GREEN_BTN, "Save as template")
             self.modal_rects["save"] = save
         self._button(sc, close, DARK, "Close")
         self.modal_rects["cancel"] = close
@@ -2210,7 +2266,7 @@ class Dashboard:
     def _modal_drive(self, sc):
         mw, mh = 620, 400
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
 
         title = self.f_mh.render("Where should the %s go?" % (
@@ -2228,9 +2284,9 @@ class Dashboard:
             ry = top + i * (row_h + 6)
             rect = pygame.Rect(mx + 20, ry, mw - 40, row_h)
             usb = drive["kind"] == "usb"
-            pygame.draw.rect(sc, (16, 30, 52) if usb else (22, 22, 36),
+            pygame.draw.rect(sc, BLUE_BTN if usb else KEY,
                              rect, border_radius=7)
-            pygame.draw.rect(sc, (0, 96, 180) if usb else (60, 60, 90),
+            pygame.draw.rect(sc, EDGE if usb else EDGE,
                              rect, 1, border_radius=7)
 
             icon = OK_C if usb else DIM
@@ -2261,7 +2317,7 @@ class Dashboard:
     def _modal_keyboard(self, sc):
         mw, mh = 980, 470
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
 
         where = self.chosen_drive["label"] if self.chosen_drive else ""
@@ -2270,8 +2326,8 @@ class Dashboard:
 
         # text field
         field = pygame.Rect(mx + 20, my + 34, mw - 40, 50)
-        pygame.draw.rect(sc, (6, 6, 14), field, border_radius=6)
-        pygame.draw.rect(sc, (0, 96, 180), field, 2, border_radius=6)
+        pygame.draw.rect(sc, FIELD, field, border_radius=6)
+        pygame.draw.rect(sc, EDGE, field, 2, border_radius=6)
         if self.kb_mask:
             shown = "*" * len(self.kb_text)
             hint = "(password)"
@@ -2302,8 +2358,8 @@ class Dashboard:
             ky = start_y + r * (kh + gap)
             for ch in row:
                 rect = pygame.Rect(kx, ky, kw, kh)
-                pygame.draw.rect(sc, (30, 32, 50), rect, border_radius=6)
-                pygame.draw.rect(sc, (58, 60, 88), rect, 1, border_radius=6)
+                pygame.draw.rect(sc, KEY, rect, border_radius=6)
+                pygame.draw.rect(sc, EDGE, rect, 1, border_radius=6)
                 glyph = self.f_mh.render(ch, True, WHITE)
                 sc.blit(glyph, (rect.centerx - glyph.get_width() // 2,
                                 rect.centery - glyph.get_height() // 2))
@@ -2316,23 +2372,23 @@ class Dashboard:
         sym_on = self.kb_layer == "sym"
         actions = [
             ("__shift__", "SHIFT", 112,
-             (0, 86, 150) if shift_on else (30, 32, 50), WHITE),
+             BLUE_BTN if shift_on else KEY, WHITE),
             ("__sym__", "abc" if sym_on else "!#1", 100,
-             (0, 86, 150) if sym_on else (30, 32, 50), WHITE),
-            ("__space__", "space", 206, (30, 32, 50), WHITE),
-            ("__back__", "back", 112, (52, 38, 20), WHITE),
-            ("__clear__", "clear", 112, (52, 38, 20), WHITE),
-            ("__cancel__", "cancel", 112, (48, 24, 28), (220, 150, 160)),
+             BLUE_BTN if sym_on else KEY, WHITE),
+            ("__space__", "space", 206, KEY, WHITE),
+            ("__back__", "back", 112, BROWN_BTN, WHITE),
+            ("__clear__", "clear", 112, BROWN_BTN, WHITE),
+            ("__cancel__", "cancel", 112, RED_BTN, WHITE),
             ("__ok__", {"wifi": "JOIN", "template": "SAVE"}.get(
                 self.kb_mode, "START"), 134,
-             (0, 110, 50), WHITE),
+             GREEN_BTN, WHITE),
         ]
         total = sum(a[2] for a in actions) + gap * (len(actions) - 1)
         ax = mx + (mw - total) // 2
         for key, label, width, fill, colour in actions:
             rect = pygame.Rect(ax, ay, width, kh)
             pygame.draw.rect(sc, fill, rect, border_radius=6)
-            pygame.draw.rect(sc, (70, 72, 100), rect, 1, border_radius=6)
+            pygame.draw.rect(sc, EDGE, rect, 1, border_radius=6)
             glyph = self.f_mb.render(label, True, colour)
             sc.blit(glyph, (rect.centerx - glyph.get_width() // 2,
                             rect.centery - glyph.get_height() // 2))
@@ -2342,7 +2398,7 @@ class Dashboard:
     def _modal_connect(self, sc, state):
         mw, mh = 470, 266
         mx, my = (W - mw) // 2, (H - mh) // 2
-        pygame.draw.rect(sc, (14, 14, 26), (mx, my, mw, mh), border_radius=10)
+        pygame.draw.rect(sc, DIALOG, (mx, my, mw, mh), border_radius=10)
         pygame.draw.rect(sc, LINE, (mx, my, mw, mh), 2, border_radius=10)
         title = self.f_mh.render("ECU Connection", True, WHITE)
         sc.blit(title, (mx + (mw - title.get_width()) // 2, my + 13))
@@ -2371,7 +2427,7 @@ class Dashboard:
                 sc.blit(self.f_small.render(dev["label"][:46], True, (160, 170, 200)),
                         (mx + 40, my + 109 + i * 21))
         else:
-            sc.blit(self.f_small.render("none found", True, (130, 70, 70)),
+            sc.blit(self.f_small.render("none found", True, ERR_C),
                     (mx + 28, my + 114))
 
         connected = state is ConnectionState.CONNECTED
@@ -2381,9 +2437,9 @@ class Dashboard:
         r_demo = pygame.Rect(mx + mw // 2 - bw // 2, by, bw, bh)
         r_cancel = pygame.Rect(mx + mw - 16 - bw, by, bw, bh)
         self._button(sc, r_action,
-                     (120, 0, 16) if connected else (0, 52, 124),
+                     RED_BTN if connected else BLUE_BTN,
                      "Disconnect" if connected else "Reconnect")
-        self._button(sc, r_demo, (38, 38, 100), "Demo Mode")
+        self._button(sc, r_demo, KEY, "Demo Mode")
         self._button(sc, r_cancel, DARK, "Cancel", DIM)
         self.modal_rects = {
             "disconnect" if connected else "reconnect": r_action,

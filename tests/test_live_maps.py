@@ -492,5 +492,34 @@ class RecordButton(unittest.TestCase):
         self.assertFalse(self.d.kb_mask)
 
 
+@unittest.skipIf(pygame is None, "needs pygame")
+class MapColours(unittest.TestCase):
+    """Cells in use are white; the rest run green to red, lambda reversed."""
+
+    def cells(self, lam):
+        import td5_dashboard as D
+        d = D.Dashboard(preview=True)
+        d.in_splash, d.page, d.show_lambda = False, D.Page.MAPS, lam
+        table = EngineMap([5000, 7000, 9000], [1000, 2000, 3000],
+                          [[2800, 4000, 6600]] * 2 + [[2800, 4000, 0]], 0, "ecu")
+        d.maps = dict(d.maps, smoke=table)
+        data = {"rpm_raw": 1000, "air_mass_map_raw": 5000, "air_mass_maf_raw": 5000}
+        d._draw(data, D.ConnectionState.CONNECTED)
+        cw, ch = D.GRID_W / 3.0, D.GRID_H / 3.0
+        return lambda r, c: tuple(d.screen.get_at(
+            (int(D.GRID_X + c * cw + 12), int(D.GRID_Y + r * ch + 12))))[:3]
+
+    def test_fuel(self):
+        at = self.cells(False)
+        self.assertEqual(at(0, 0), (255, 255, 255))
+        self.assertGreater(at(1, 0)[1], at(1, 0)[0])        # low is green
+        self.assertGreater(at(1, 2)[0], 2 * at(1, 2)[1])    # high is red
+
+    def test_lambda(self):
+        at = self.cells(True)       # 1.23, 1.21, 0.94; a cell with no fuel too
+        self.assertEqual(at(0, 0), (255, 255, 255))
+        self.assertGreater(at(1, 2)[0], 2 * at(1, 2)[1])    # rich is red
+
+
 if __name__ == "__main__":
     unittest.main()
