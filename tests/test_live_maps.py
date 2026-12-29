@@ -494,7 +494,7 @@ class RecordButton(unittest.TestCase):
 
 @unittest.skipIf(pygame is None, "needs pygame")
 class MapColours(unittest.TestCase):
-    """Cells in use are white; the rest run green to red, lambda reversed."""
+    """Cells run green to red, lambda reversed; those in use get a white border."""
 
     def cells(self, lam):
         import td5_dashboard as D
@@ -506,18 +506,21 @@ class MapColours(unittest.TestCase):
         data = {"rpm_raw": 1000, "air_mass_map_raw": 5000, "air_mass_maf_raw": 5000}
         d._draw(data, D.ConnectionState.CONNECTED)
         cw, ch = D.GRID_W / 3.0, D.GRID_H / 3.0
-        return lambda r, c: tuple(d.screen.get_at(
-            (int(D.GRID_X + c * cw + 12), int(D.GRID_Y + r * ch + 12))))[:3]
+        return lambda r, c, inset=12: tuple(d.screen.get_at(
+            (int(D.GRID_X + c * cw + inset), int(D.GRID_Y + r * ch + inset))))[:3]
 
     def test_fuel(self):
         at = self.cells(False)
-        self.assertEqual(at(0, 0), (255, 255, 255))
+        self.assertEqual(at(0, 0, 1), (255, 255, 255))      # in use: border only
+        self.assertEqual(at(0, 0), at(1, 0))
+        self.assertNotEqual(at(1, 0, 1), (255, 255, 255))
         self.assertGreater(at(1, 0)[1], at(1, 0)[0])        # low is green
         self.assertGreater(at(1, 2)[0], 2 * at(1, 2)[1])    # high is red
 
     def test_lambda(self):
         at = self.cells(True)       # 1.23, 1.21, 0.94; a cell with no fuel too
-        self.assertEqual(at(0, 0), (255, 255, 255))
+        self.assertEqual(at(0, 0, 1), (255, 255, 255))
+        self.assertEqual(at(0, 0), at(1, 0))
         self.assertGreater(at(1, 2)[0], 2 * at(1, 2)[1])    # rich is red
 
 

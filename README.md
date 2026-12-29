@@ -81,8 +81,8 @@ bytes. This is corrected at startup. See [docs/LIVE_MAPS.md](docs/LIVE_MAPS.md).
 ## The four pages
 
 **Gauge page** — RPM band across the top with nine shift lights, big RPM and
-speed figures, and eight data cells. The band runs from ice blue to amber at
-about 3300 rpm and red from about 3600. At maximum RPM the band and lights flash.
+speed figures, and eight data cells. At maximum RPM the band and lights flash,
+each keeping its own zone colour.
 
 **Map page** — the smoke limiter, driver wish and torque limiter maps with the live
 position lit up, and which one is setting the fuel. You read the

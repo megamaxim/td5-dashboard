@@ -63,9 +63,9 @@ bytes 3-10, taken as mV; not verified). `driver_pos` in a recording is the map p
 
 ## Colours
 
-The cells in use now are bright white, with the thickest outline on the one that counts
-most, and their rpm and column headings turn white too. The other cells run from green
-(least fuel in this map) through yellow to red (most fuel). Tap the smoke map for lambda:
+The cells in use now have a white border, thickest on the one that counts most, and their
+rpm and column headings turn white. Every cell keeps its colour, from green (least fuel in
+this map) through yellow to red (most fuel). Tap the smoke map for lambda:
 there red is 1.10 or richer and green is 1.60 or leaner, the same for every map.
 
 ## Volumetric efficiency
