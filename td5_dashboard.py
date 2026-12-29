@@ -12,6 +12,7 @@ At maximum RPM the band segments and the lights flash in their own
 zone colours (green stays green, amber stays amber, red stays red).
 """
 
+from functools import lru_cache
 import getpass
 import math
 import os
@@ -35,11 +36,13 @@ from td5_comms import ConnectionState, TD5Comms, detect_devices
 
 # ---- screen -------------------------------------------------------------
 W, H = 1024, 600
-FPS = 30
-RPM_FOLLOW = 0.6        # share of the gap the rpm band closes each frame
+FPS = 60                # how often touch and new readings are looked at
+IDLE_REDRAW = 0.1       # redraw at least this often, for clocks and pulses
+RPM_LAG = 0.036         # s, time constant of the rpm band's glide
 
 RPM_MIN, RPM_MAX = 600, 4400
 FLASH_HZ = 5.0
+REDLINE = 0.985         # share of the band where it starts to flash
 
 # ---- palette ------------------------------------------------------------
 BG = (18, 78, 158)          # the blue everything sits on
@@ -193,6 +196,14 @@ class Modal(Enum):
     DYNO = auto()
 
 
+class _Font:
+    """A font that keeps the text it drew lately, as most of it repeats."""
+
+    def __init__(self, font, size):
+        self.size = font.size
+        self.render = lru_cache(max(40, 7000 // size))(font.render)
+
+
 class _NullLogger:
     """Stand-in for CSVLogger when running under preview.py."""
     recording = False
@@ -244,8 +255,12 @@ class Dashboard:
         self._init_display()
         self._init_fonts()
         self._load_logo()
-        self._build_segments()
         self._build_gauge()
+        self._build_lights()
+        self._build_band()
+        self.shade = pygame.Surface((W, H), 0, self.screen)
+        self.shade.fill((4, 24, 60))
+        self.shade.set_alpha(200)
 
         self.sensors = load_sensors()
         self.sensor_names = [n for n, s in self.sensors.items() if s.enabled]
@@ -257,6 +272,10 @@ class Dashboard:
         self.splash_start = time.monotonic()
         self.in_splash = True
         self.smooth_rpm = float(RPM_MIN)
+        self._followed = time.monotonic()
+        self._news = True       # something to show since the last redraw
+        self._drawn = 0.0       # when that was
+        self._shown = None      # shift lights and segments lit in it
 
         self._lock = threading.Lock()
         self._data = {}
@@ -269,6 +288,7 @@ class Dashboard:
                          "lambda", "limiter", "driver_pos", "ve"],
         )
 
+        self.saving = False     # a file is being finished on another thread
         self.r_rec = pygame.Rect(0, 0, 1, 1)
         self.r_page = pygame.Rect(0, 0, 1, 1)
         self.r_grid = pygame.Rect(0, 0, SIDE_X - 8, STATUS_Y)
@@ -291,6 +311,7 @@ class Dashboard:
         self.r_tabs = {kind: pygame.Rect(SIDE_X + i * 67, 474, 62, 52)
                        for i, kind in enumerate(KINDS)}
         self.show_lambda = False
+        self.grid = None        # (map, lambda shown, picture) last drawn
 
         # dyno page
         self.dyno_set = dyno.load_settings()
@@ -399,7 +420,9 @@ class Dashboard:
                     print("[dash] WARNING: no connected DRM output found")
 
         try:
-            pygame.init()
+            # not pygame.init(): that opens the sound card as well
+            pygame.display.init()
+            pygame.font.init()
             try:
                 self.screen = pygame.display.set_mode((W, H), pygame.NOFRAME)
             except pygame.error:
@@ -425,7 +448,8 @@ class Dashboard:
             # pygame still needs a video subsystem for fonts and events, but
             # it must not try to own the screen - that is our job here.
             os.environ["SDL_VIDEODRIVER"] = "dummy"
-            pygame.init()
+            pygame.display.init()
+            pygame.font.init()
             pygame.display.set_mode((W, H))
             self.fb = fb_output.FramebufferScreen(W, H)
             self.screen = self.fb.surface
@@ -470,10 +494,10 @@ class Dashboard:
         def pick(size, bold=False, names=prop):
             for name in names:
                 try:
-                    return pygame.font.SysFont(name, size, bold=bold)
+                    return _Font(pygame.font.SysFont(name, size, bold=bold), size)
                 except Exception:
                     continue
-            return pygame.font.Font(None, size)
+            return _Font(pygame.font.Font(None, size), size)
 
         self.f_huge = pick(78, True, mono)
         self.f_big = pick(42, True, mono)
@@ -505,29 +529,95 @@ class Dashboard:
             except Exception as exc:
                 print("[dash] logo: %s" % exc)
 
-    def _build_segments(self):
-        """Pre-compute the quad for every band segment."""
-        self.segments = []
-        for i in range(N_SEG):
-            xa = BX0 + (BX1 - BX0) * (i / float(N_SEG))
-            xb = BX0 + (BX1 - BX0) * ((i + 1) / float(N_SEG))
-            quad = [
-                (xa + band_skew(xa), band_top(xa)),
-                (xb + band_skew(xb), band_top(xb)),
-                (xb, band_bottom(xb)),
-                (xa, band_bottom(xa)),
-            ]
-            self.segments.append({
-                "quad": quad,
-                "frac": i / float(N_SEG - 1),
-                "top": (quad[0], quad[1]),
-                "div": (quad[1], quad[2]),
-            })
+    @staticmethod
+    def _smooth(box, colour, paint):
+        """
+        Draw at three times the size and scale down, for clean edges. The
+        surface starts out clear but in the given colour, so no other colour
+        creeps into those edges.
+        """
+        big = pygame.Surface((box.w * 3, box.h * 3), pygame.SRCALPHA)
+        big.fill(tuple(colour) + (0,))
+        paint(big, lambda x, y: ((x - box.x) * 3, (y - box.y) * 3))
+        return pygame.transform.smoothscale(big, box.size)
 
-        self.band_outline_top = [
-            (x + band_skew(x), band_top(x)) for x in range(BX0, BX1 + 1, 4)]
-        self.band_outline_bot = [
-            (x, band_bottom(x)) for x in range(BX0, BX1 + 1, 4)]
+    def _build_lights(self):
+        """A strip for every number of shift lights lit, 0 to 9."""
+        lit = [G_LIT] * 3 + [Y_LIT] * 3 + [R_LIT] * 3
+        dim = [G_DIM] * 3 + [Y_DIM] * 3 + [R_DIM] * 3
+        reach = LIGHT_R * 2
+        strip = pygame.Surface((W, LIGHT_CY + reach), 0, self.screen)
+        strip.fill(NIGHT)
+
+        def light(i, on):
+            box = pygame.Rect(LIGHT_XS[i] - reach, LIGHT_CY - reach,
+                              reach * 2, reach * 2)
+
+            def paint(big, at):
+                centre = at(LIGHT_XS[i], LIGHT_CY)
+                if on:
+                    pygame.draw.circle(big, lit[i] + (46,), centre,
+                                       int(LIGHT_R * 5.7))
+                pygame.draw.circle(big, BLACK, centre, LIGHT_R * 3)
+                pygame.draw.circle(big, lit[i] if on else dim[i], centre,
+                                   LIGHT_R * 3 - 3)
+                if on:
+                    pygame.draw.circle(big, [min(255, c + 70) for c in lit[i]],
+                                       at(LIGHT_XS[i] - 6, LIGHT_CY - 6), LIGHT_R)
+            return self._smooth(box, lit[i] if on else dim[i], paint), box
+
+        for i in range(9):
+            strip.blit(*light(i, False))
+        self.light_strips = [strip]
+        for i in range(9):
+            strip = strip.copy()
+            box = light(i, True)[1]
+            # clear the unlit one, but not its neighbour's glow
+            pygame.draw.circle(strip, NIGHT, box.center, LIGHT_R + 1)
+            strip.blit(*light(i, True))
+            self.light_strips.append(strip)
+
+    def _build_band(self):
+        """The rpm band drawn for every number of segments lit, 0 to 20."""
+        box = self.band_box = pygame.Rect(BX0 - 6, TOP_FLAT - 6,
+                                          BX1 - BX0 + 12, BOT_START - TOP_FLAT + 12)
+        edges = [BX0 + (BX1 - BX0) * i / float(N_SEG) for i in range(N_SEG + 1)]
+        # follow the curve inside a segment too, not just its corners
+        steps = [[a + (b - a) * k / 8.0 for k in range(9)]
+                 for a, b in zip(edges, edges[1:])]
+
+        def top(x):
+            return x + band_skew(x), band_top(x)
+
+        def bottom(x):
+            return x, band_bottom(x)
+
+        def segment(i, on):
+            colour = zone_colours(i / float(N_SEG - 1))[0 if on else 1]
+            return self._smooth(box, colour, lambda big, at: pygame.draw.polygon(
+                big, colour, [at(*top(x)) for x in steps[i]] +
+                             [at(*bottom(x)) for x in reversed(steps[i])]))
+
+        dividers = self._smooth(box, NIGHT, lambda big, at: [
+            pygame.draw.line(big, NIGHT, at(*top(x)), at(*bottom(x)), 6)
+            for x in edges[1:-1]])
+        along = range(BX0, BX1 + 1, 4)
+        outline = self._smooth(box, WHITE, lambda big, at: pygame.draw.lines(
+            big, WHITE, True, [at(*top(x)) for x in along] +
+                              [at(*bottom(x)) for x in reversed(along)], 6))
+
+        fill = pygame.Surface(box.size, 0, self.screen)
+        fill.fill(NIGHT)
+        for i in range(N_SEG):
+            fill.blit(segment(i, False), (0, 0))
+        self.bands = []
+        for i in range(N_SEG + 1):
+            if i:
+                fill.blit(segment(i - 1, True), (0, 0))
+            band = fill.copy()
+            band.blit(dividers, (0, 0))
+            band.blit(outline, (0, 0))
+            self.bands.append(band)
 
     def _build_gauge(self):
         """
@@ -581,6 +671,7 @@ class Dashboard:
             data["driver_pos"] = None if span is None \
                 else round((span[0] + span[1]) / 200.0, 1)
             self._data.update(data)
+            self._news = True
             if data.get("pid") in (None, 0x1D):     # once per fuelling reading
                 self._check_maps(data)
             self.dyno.feed(data)
@@ -697,25 +788,31 @@ class Dashboard:
                 data["driver_demand_raw"])
 
     def _on_state(self, state):
+        live = state in (ConnectionState.CONNECTED, ConnectionState.DEMO)
         with self._lock:
             self._state = state
+            self._news = True
             if state is not ConnectionState.CONNECTED:
                 self.map_busy = False
-            if state not in (ConnectionState.CONNECTED, ConnectionState.DEMO) \
-                    and self.dyno.state != "idle":
-                self.dyno.cancel("Lost the ECU")
+            if not live:
+                self._data = {}         # old readings must not look live
+                if self.dyno.state != "idle":
+                    self.dyno.cancel("Lost the ECU")
+        if not live:
+            self.logger.update({})      # nor be recorded as if they were
 
     # ---- main loop ------------------------------------------------------
     def run(self):
         try:
             while True:
-                self._handle_events()
+                if self._handle_events():
+                    self._news = True
                 with self._lock:
                     data = dict(self._data)
                     state = self._state
+                    news, self._news = self._news, False
 
-                target = float(data.get("rpm") or RPM_MIN)
-                self.smooth_rpm += (target - self.smooth_rpm) * RPM_FOLLOW
+                self._follow(data.get("rpm"))
 
                 if self.in_splash:
                     self._draw_splash()
@@ -730,13 +827,34 @@ class Dashboard:
                         if self.modal is Modal.NONE:
                             self._open_templates()
                     self._dyno_collect()
-                    self._draw(data, state)
+                    if news or self._stale():
+                        self._drawn = time.monotonic()
+                        self._draw(data, state)
                 self.clock.tick(FPS)
         except KeyboardInterrupt:
             self._quit()
 
+    def _follow(self, rpm):
+        """Glide the band towards the last reading."""
+        now = time.monotonic()
+        gap = float(rpm or RPM_MIN) - self.smooth_rpm
+        if abs(gap) < 2.0:
+            self.smooth_rpm += gap
+        else:
+            self.smooth_rpm += gap * (1.0 - math.exp(
+                (self._followed - now) / RPM_LAG))
+        self._followed = now
+
+    def _stale(self):
+        """Does the screen need drawing again with no new reading or touch?"""
+        if self.page is Page.GAUGE and self._lit() != self._shown:
+            return True
+        return time.monotonic() - self._drawn >= IDLE_REDRAW
+
     def _handle_events(self):
-        for ev in pygame.event.get():
+        """Act on touches and keys. True if there were any."""
+        events = pygame.event.get()
+        for ev in events:
             if ev.type == pygame.QUIT:
                 self._quit()
             elif ev.type == pygame.KEYDOWN:
@@ -749,11 +867,16 @@ class Dashboard:
                 elif ev.key == pygame.K_UP:
                     self.scroll = max(0, self.scroll - 1)
             elif ev.type in (pygame.MOUSEBUTTONDOWN, pygame.FINGERDOWN):
+                # SDL sends a finger as a mouse click too: act on it once.
+                # The wheel counts as buttons 4 and 5.
+                if getattr(ev, "touch", False) or getattr(ev, "button", 1) != 1:
+                    continue
                 if ev.type == pygame.FINGERDOWN:
                     pos = (int(ev.x * W), int(ev.y * H))
                 else:
                     pos = ev.pos
                 self._on_touch(pos)
+        return bool(events)
 
     def _on_touch(self, pos):
         if self.in_splash:
@@ -883,10 +1006,24 @@ class Dashboard:
 
     def _record_button(self):
         """RECORD starts the drive picker; STOP ends the recording."""
+        if self.saving:
+            return
         if self.logger.recording:
-            self.logger.stop()
+            self._aside(self.logger.stop)
             return
         self._pick_drive("log")
+
+    def _aside(self, job):
+        """Finish a file off the screen's thread: a slow stick takes seconds."""
+        self.saving = True
+
+        def work():
+            try:
+                job()
+            finally:
+                self.saving = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _pick_drive(self, purpose):
         self.drive_for = purpose
@@ -1150,7 +1287,8 @@ class Dashboard:
     def _draw(self, data, state):
         sc = self.screen
         self._last_data = data
-        sc.fill(BG)
+        if self.page is not Page.GAUGE:     # that one covers all of it
+            sc.fill(BG)
         if self.page is Page.GAUGE:
             self._draw_gauge_page(sc, data)
         elif self.page is Page.MAPS:
@@ -1165,67 +1303,25 @@ class Dashboard:
         self._present()
 
     # ---- gauge page -----------------------------------------------------
-    def _draw_gauge_page(self, sc, data):
+    def _lit(self):
+        """How many shift lights and band segments are lit at this moment."""
         frac = rpm_fraction(self.smooth_rpm)
-        redline = frac >= 0.985
-        flash_on = redline and math.sin(time.monotonic() * FLASH_HZ * 2 * math.pi) > 0
+        if frac >= REDLINE:
+            on = math.sin(time.monotonic() * FLASH_HZ * 2 * math.pi) > 0
+            return (9, N_SEG) if on else (0, 0)
+        return (sum(frac >= (i + 1) / 9.0 for i in range(9)),
+                sum(frac >= i / float(N_SEG - 1) for i in range(N_SEG)))
 
+    def _draw_gauge_page(self, sc, data):
+        self._shown = lights, segments = self._lit()
         sc.blit(self.g_back, (0, 0))
-        self._draw_lights(sc, frac, redline, flash_on)
-        self._draw_band(sc, frac, redline, flash_on)
-        self._draw_rpm_speed(sc, data, frac)
+        sc.blit(self.light_strips[lights], (0, 0))
+        sc.blit(self.bands[segments], self.band_box)
+        self._draw_rpm_speed(sc, data, rpm_fraction(self.smooth_rpm))
         self._draw_cells(sc, data)
 
-    def _draw_lights(self, sc, frac, redline, flash_on):
-        groups = [G_LIT, G_LIT, G_LIT, Y_LIT, Y_LIT, Y_LIT, R_LIT, R_LIT, R_LIT]
-        dims = [G_DIM, G_DIM, G_DIM, Y_DIM, Y_DIM, Y_DIM, R_DIM, R_DIM, R_DIM]
-        for i, cx in enumerate(LIGHT_XS):
-            lit_col, dim_col = groups[i], dims[i]
-            if redline:
-                on = flash_on
-            else:
-                on = frac >= (i + 1) / 9.0
-            colour = lit_col if on else dim_col
-
-            if on:
-                glow = pygame.Surface((LIGHT_R * 5, LIGHT_R * 5), pygame.SRCALPHA)
-                pygame.draw.circle(glow, lit_col + (46,),
-                                   (LIGHT_R * 2 + LIGHT_R // 2,
-                                    LIGHT_R * 2 + LIGHT_R // 2),
-                                   int(LIGHT_R * 1.9))
-                sc.blit(glow, (cx - LIGHT_R * 2 - LIGHT_R // 2,
-                               LIGHT_CY - LIGHT_R * 2 - LIGHT_R // 2))
-            pygame.draw.circle(sc, colour, (cx, LIGHT_CY), LIGHT_R)
-            if on:
-                hi = tuple(min(255, c + 70) for c in lit_col)
-                pygame.draw.circle(sc, hi, (cx - 6, LIGHT_CY - 6), LIGHT_R // 3)
-            pygame.draw.circle(sc, (0, 0, 0), (cx, LIGHT_CY), LIGHT_R, 1)
-
-    def _draw_band(self, sc, frac, redline, flash_on):
-        for seg in self.segments:
-            lit_col, dim_col = zone_colours(seg["frac"])
-            if redline:
-                on = flash_on
-            else:
-                on = frac >= seg["frac"]
-            pygame.draw.polygon(sc, lit_col if on else dim_col, seg["quad"])
-            if on:
-                pygame.draw.line(sc, (255, 255, 255), seg["top"][0], seg["top"][1], 3)
-            pygame.draw.line(sc, NIGHT, seg["div"][0], seg["div"][1], 3)
-
-        pygame.draw.lines(sc, WHITE, False, self.band_outline_top, 2)
-        pygame.draw.lines(sc, WHITE, False, self.band_outline_bot, 2)
-        pygame.draw.line(sc, WHITE,
-                         (BX0 + band_skew(BX0), band_top(BX0)),
-                         (BX0, band_bottom(BX0)), 2)
-        pygame.draw.line(sc, WHITE,
-                         (BX1, band_top(BX1)), (BX1, band_bottom(BX1)), 2)
-
     def _draw_rpm_speed(self, sc, data, frac):
-        rpm = int(data.get("rpm") or 0)
-        spd = int(data.get("speed") or 0)
-
-        text = self.f_rpm.render(str(rpm), True, WHITE)
+        text = self.f_rpm.render(fmt(data.get("rpm"), "{:.0f}"), True, WHITE)
         cy = 266
         # digits stay put: they are lined up on the right
         box = text.get_rect(midright=(640, cy))
@@ -1235,7 +1331,7 @@ class Dashboard:
         sc.blit(text, box)
         sc.blit(self.f_mb.render("rpm", True, ICE), (664, 286))
 
-        text = self.f_rpm.render(str(spd), True, WHITE)
+        text = self.f_rpm.render(fmt(data.get("speed"), "{:.0f}"), True, WHITE)
         sc.blit(text, text.get_rect(midright=(940, cy)))
         sc.blit(self.f_mb.render("km/h", True, ICE), (952, 286))
 
@@ -1285,60 +1381,78 @@ class Dashboard:
                 for cell, share in table.weights(at, rpm).items():
                     using[cell] = max(share, using.get(cell, 0.0))
         lam = kind == "smoke" and self.show_lambda
-        per = 10.0 if kind == "smoke" else 100.0
-
         ncol, nrow = len(table.x), len(table.y)
         cw, ch = GRID_W / float(ncol), GRID_H / float(nrow)
-        font = self.f_grid if cw >= 70 and ch >= 28 else \
-            self.f_row if cw >= 52 and ch >= 22 else self.f_lbl
+
+        def column(c):
+            return pygame.Rect(round(GRID_X + c * cw), 4, int(cw) - 2, 26)
+
+        def line(r):
+            return pygame.Rect(4, round(GRID_Y + r * ch), GRID_X - 10, int(ch) - 2)
+
+        def cell(r, c):
+            return pygame.Rect(round(GRID_X + c * cw), round(GRID_Y + r * ch),
+                               int(cw) - 2, int(ch) - 2)
+
+        def heading(on, text, box, live=False):
+            """Axis value, picked out in white where the engine is now."""
+            if live:
+                pygame.draw.rect(on, WHITE, box, border_radius=4)
+            surf = self.f_axis.render(text, True, BLACK if live else WHITE)
+            on.blit(surf, surf.get_rect(center=box.center))
+
+        per = 10.0 if kind == "smoke" else 100.0
+        across = ["%g" % round(a / per, 1) + ("%" if kind == "driver" else "")
+                  for a in table.x]
+
+        # The map itself only changes with the template, so it is drawn once
+        if self.grid is None or self.grid[0] is not table or self.grid[1] != lam:
+            sheet = pygame.Surface((SIDE_X, STATUS_Y), 0, self.screen)
+            sheet.fill(BG)
+            sheet.blit(self.f_axis.render("rpm", True, LABEL), (14, 7))
+            for c, text in enumerate(across):
+                heading(sheet, text, column(c))
+            for r, n in enumerate(table.y):
+                heading(sheet, str(n), line(r))
+            self._draw_values(sheet, table, lam, cell)
+            self.grid = (table, lam, sheet)
+        sc.blit(self.grid[2], (0, 0))
+
+        live = {k: w for k, w in using.items() if w > 0.005}
+        for c in {c for _, c in live}:
+            heading(sc, across[c], column(c), True)
+        for r in {r for r, _ in live}:
+            heading(sc, str(table.y[r]), line(r), True)
+        # White round the cells in use, thickest on the one that counts most.
+        # Mostly over the gaps, to stay clear of the numbers.
+        best = max(live.values(), default=0.0)
+        for (r, c), share in sorted(live.items(), key=lambda kw: kw[1]):
+            edge, rect = 6 if share == best else 4, cell(r, c).inflate(6, 6)
+            pygame.draw.rect(sc, BLACK, rect, edge + 1)
+            pygame.draw.rect(sc, WHITE, rect, edge)
+
+    def _draw_values(self, sc, table, lam, cell):
+        """Every value of a map on its colour."""
+        box = cell(0, 0)
+        font = self.f_grid if box.w >= 68 and box.h >= 26 else \
+            self.f_row if box.w >= 50 and box.h >= 20 else self.f_lbl
         shown = [[table.cell_lambda(r, c) if lam else table.z[r][c] / 100.0
-                  for c in range(ncol)] for r in range(nrow)]
+                  for c in range(len(table.x))] for r in range(len(table.y))]
         # Fuel is coloured across this map's own range, less than nothing
         # (overrun) counting as nothing. Lambda keeps one scale for every
         # map, so a colour always means the same mixture.
         flat = [max(0.0, v) for row in shown for v in row if v is not None]
         lo, hi = (LEAN, RICH) if lam else (min(flat), max(flat))
-
-        def heading(text, on, box):
-            """Axis value, picked out in white where the engine is now."""
-            if on:
-                pygame.draw.rect(sc, WHITE, box, border_radius=4)
-            surf = self.f_axis.render(text, True, BLACK if on else WHITE)
-            sc.blit(surf, surf.get_rect(center=box.center))
-
-        sc.blit(self.f_axis.render("rpm", True, LABEL), (14, 7))
-        for c, a in enumerate(table.x):
-            heading("%g" % round(a / per, 1) + ("%" if kind == "driver" else ""),
-                    any(k[1] == c for k, w in using.items() if w > 0.005),
-                    pygame.Rect(round(GRID_X + c * cw), 4, int(cw) - 2, 26))
-
-        best, marks = max(using.values(), default=0.0), []
-        for r, n in enumerate(table.y):
-            y = GRID_Y + r * ch
-            heading(str(n), any(k[0] == r for k, w in using.items() if w > 0.005),
-                    pygame.Rect(4, round(y), GRID_X - 10, int(ch) - 2))
-            for c in range(ncol):
-                share = using.get((r, c), 0.0)
-                value = shown[r][c]
+        for r, row in enumerate(shown):
+            for c, value in enumerate(row):
                 heat = 0.0 if value is None else \
                     (max(0.0, value) - lo) / float(hi - lo or 1)
-                rect = pygame.Rect(round(GRID_X + c * cw), round(y),
-                                   int(cw) - 2, int(ch) - 2)
-                live = share > 0.005
+                rect = cell(r, c)
                 pygame.draw.rect(sc, scale_colour(heat), rect)
-                if live:
-                    marks.append((share, rect))
                 text = "--" if value is None else \
                     "%.2f" % value if lam else "%.1f" % value
                 surf = font.render(text, True, BLACK)
                 sc.blit(surf, surf.get_rect(center=rect.center))
-
-        # White round the cells in use, thickest on the one that counts most.
-        # Drawn last and mostly over the gaps, to stay clear of the numbers.
-        for share, rect in sorted(marks, key=lambda m: m[0]):
-            edge = 6 if share == best else 4
-            pygame.draw.rect(sc, BLACK, rect.inflate(6, 6), edge + 1)
-            pygame.draw.rect(sc, WHITE, rect.inflate(6, 6), edge)
 
     def _draw_curve(self, sc, data, table, rpm):
         """The torque map is one row, so it reads better as a line."""
@@ -1630,16 +1744,24 @@ class Dashboard:
 
     def _dyno_copy(self, drive):
         self.modal = Modal.NONE
-        name = os.path.basename(self.dyno_saved)
-        try:
-            with open(self.dyno_saved, "rb") as src, \
-                    open(os.path.join(drive["path"], name), "wb") as dst:
-                dst.write(src.read())
-                dst.flush()
-                os.fsync(dst.fileno())
-            self.dyno_msg = "Copied to %s" % drive["label"]
-        except OSError as exc:
-            self.dyno_msg = "Copy failed: %s" % exc.strerror
+        if self.saving:
+            self.dyno_msg = "Still saving, try again"
+            return
+        source = self.dyno_saved
+        self.dyno_msg = "Copying to %s ..." % drive["label"]
+
+        def copy():
+            try:
+                with open(source, "rb") as src, open(os.path.join(
+                        drive["path"], os.path.basename(source)), "wb") as dst:
+                    dst.write(src.read())
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                self.dyno_msg = "Copied to %s" % drive["label"]
+            except OSError as exc:
+                self.dyno_msg = "Copy failed: %s" % exc.strerror
+
+        self._aside(copy)
 
     def _dyno_setup_key(self, key):
         if key == "done":
@@ -1920,7 +2042,9 @@ class Dashboard:
         bw, gap = 122, 7
         btn_x0 = W - (bw * 4 + gap * 3) - 10
 
-        if self.logger.recording:
+        if self.saving:
+            rec_txt, rec_col = "saving, leave the stick in", WARN_C
+        elif self.logger.recording:
             mins, secs = divmod(int(self.logger.elapsed), 60)
             name = self.logger.filename
             if len(name) > 14:
@@ -1934,7 +2058,7 @@ class Dashboard:
         rec_surf = self.f_small.render(rec_txt, True, rec_col)
         sc.blit(rec_surf, (btn_x0 - rec_surf.get_width() - 14, cy - 9))
 
-        recording = self.logger.recording
+        recording = self.logger.recording and not self.saving
         buttons = [
             ("STOP" if recording else "RECORD",
              RED_BTN if recording else (120, 26, 56),
@@ -1972,9 +2096,7 @@ class Dashboard:
 
     # ---- modals ---------------------------------------------------------
     def _draw_modal(self, sc, state):
-        shade = pygame.Surface((W, H), pygame.SRCALPHA)
-        shade.fill((4, 24, 60, 200))
-        sc.blit(shade, (0, 0))
+        sc.blit(self.shade, (0, 0))
         if self.modal is Modal.POWER:
             self._modal_power(sc)
         elif self.modal is Modal.FORMULA:

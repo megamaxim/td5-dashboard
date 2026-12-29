@@ -11,8 +11,9 @@ emulation (vc4drmfb) gives us a plain memory-mapped buffer that always
 scans out, so this module renders to an off-screen pygame Surface and
 copies it there every frame.
 
-Cost is one memcpy per frame. At 1024x600x32bpp that is 2.4 MB, about
-70 MB/s at 30 fps, which a Pi 5 does not notice.
+Cost is one memcpy per frame, started just after the panel has finished
+drawing the last one so that no picture is shown half old and half new. At
+1024x600x32bpp that is 2.4 MB, at most 150 MB/s.
 
 Used automatically when SDL cannot open a real display, or forced with
     TD5_VIDEO=fb
@@ -28,6 +29,7 @@ import pygame
 
 FBIOGET_VSCREENINFO = 0x4600
 FBIOGET_FSCREENINFO = 0x4602
+FBIO_WAITFORVSYNC = 0x40044620
 
 
 class _FixInfo(ctypes.Structure):
@@ -131,7 +133,8 @@ class FramebufferScreen:
             self.surface = pygame.Surface((self.width, self.height), 0, 32)
             self._direct = False
 
-        self._swap_rb = (self.red_off < self.blue_off)
+        self._swap_rb = (self.red_off > self.blue_off)
+        self._vsync = True          # until the driver says it cannot
 
         print("[fb] %s  %dx%d  %dbpp  stride=%d  masks=%s  %s"
               % (device, self.fb_w, self.fb_h, self.bpp, self.stride,
@@ -146,10 +149,21 @@ class FramebufferScreen:
         return (self.width, self.height)
 
     # -- output -----------------------------------------------------------
+    def _wait(self):
+        """Wait for the panel to finish the frame it is drawing."""
+        if self._vsync:
+            try:
+                fcntl.ioctl(self._fd, FBIO_WAITFORVSYNC, struct.pack("I", 0))
+            except OSError as exc:
+                self._vsync = False
+                print("[fb] cannot wait for the panel: %s" % exc.strerror)
+
     def flip(self):
+        self._wait()
         if self._direct:
-            # Surface already matches the framebuffer layout
-            raw = self.surface.get_buffer().raw
+            # Surface already matches the framebuffer layout. Look at its
+            # memory without copying it; the surface stays locked meanwhile.
+            raw = memoryview(self.surface.get_buffer())
             src_pitch = self.surface.get_pitch()
         else:
             fmt = "BGRX" if self._swap_rb else "RGBX"
@@ -172,6 +186,7 @@ class FramebufferScreen:
                 dst = y * self.stride
                 src = y * src_pitch
                 self._map[dst:dst + row_bytes] = raw[src:src + row_bytes]
+        del raw                     # lets go of the surface
 
     def clear(self):
         self._map.seek(0)

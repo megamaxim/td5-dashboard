@@ -8,6 +8,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -265,6 +266,10 @@ class Page(unittest.TestCase):
         self.tap("dyno_rects", "usb")
         d._on_touch(d.drive_rects[0].center)
         self.draw()
+        for _ in range(100):            # it is copied in the background
+            if not d.saving:
+                break
+            time.sleep(0.02)
         self.assertEqual(os.listdir(stick), ["run3.csv"])
         self.assertIs(d.modal, D.Modal.NONE)
         # and RECORD still asks for a name afterwards

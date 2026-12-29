@@ -147,7 +147,9 @@ requirements and always scans out.
 `fb_output.py` reads the real geometry and colour masks through
 `FBIOGET_VSCREENINFO`, then builds a pygame surface with that exact pixel
 layout, so each frame is a plain memory copy. On this panel that is 16bpp
-RGB565 at 1024x600 — about 35 MB/s at 30 fps, which a Pi 5 does not notice.
+RGB565 at 1024x600, 1.2 MB a frame. The copy waits for the panel to finish the
+frame before, where the driver can say when that is. The screen is only redrawn
+when something on it has changed.
 
 Override with `TD5_VIDEO=sdl` to try SDL, or `TD5_VIDEO=fb` to force the
 framebuffer.

@@ -7,6 +7,7 @@ and the word 'raw', so nothing unsafe can be executed.
 """
 
 import configparser
+import math
 import os
 import re
 import shutil
@@ -55,7 +56,10 @@ def _compile(formula: str):
 
     def run(raw):
         try:
-            return eval(code, {"__builtins__": {}}, {"raw": raw})
+            value = eval(code, {"__builtins__": {}}, {"raw": raw})
+            # "()" gives a tuple, a root of a negative a complex number, and
+            # some powers a number too big to show: none of them is a reading
+            return value if math.isfinite(value) else None
         except Exception:
             return None
 
